@@ -47,15 +47,6 @@ type Service struct {
 
 	watchPollInterval time.Duration
 	watchMaxErrors    int
-
-	// remote is set on the server that takes calls from Dagu Cloud.
-	remote *remoteCalls
-}
-
-// remoteCalls is what the server that takes calls from Dagu Cloud checks.
-type remoteCalls struct {
-	// approvals reports whether calls may decide steps waiting for a person.
-	approvals func(context.Context) bool
 }
 
 type resourceWatcher struct {
@@ -82,16 +73,11 @@ func newStreamableHandler(server *mcpsdk.Server) http.Handler {
 
 // NewServer builds the MCP server used by the Streamable HTTP transport.
 func NewServer(api *frontendapi.API) *mcpsdk.Server {
-	return newServer(api, nil)
-}
-
-func newServer(api *frontendapi.API, remote *remoteCalls) *mcpsdk.Server {
 	svc := &Service{
 		api:               api,
 		watchers:          make(map[string]*resourceWatcher),
 		watchPollInterval: defaultRunWatchPollInterval,
 		watchMaxErrors:    defaultRunWatchMaxErrors,
-		remote:            remote,
 	}
 	options := &mcpsdk.ServerOptions{
 		Capabilities: &mcpsdk.ServerCapabilities{
@@ -105,12 +91,6 @@ func newServer(api *frontendapi.API, remote *remoteCalls) *mcpsdk.Server {
 		Instructions:       instructions,
 		SubscribeHandler:   svc.subscribe,
 		UnsubscribeHandler: svc.unsubscribe,
-	}
-	if remote != nil {
-		// A stateless call ends with its response, so nothing could carry
-		// an update.
-		options.Capabilities.Resources = &mcpsdk.ResourceCapabilities{}
-		options.SubscribeHandler, options.UnsubscribeHandler = nil, nil
 	}
 	server := mcpsdk.NewServer(&mcpsdk.Implementation{
 		Name:    "dagu",

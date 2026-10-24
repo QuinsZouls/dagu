@@ -34,7 +34,15 @@ new paid/telemetry surface since the original cut, and each sync re-removes it:
   the `/dags/{fileName}/webhook/public{,/regenerate,/sender,/missed}` endpoints,
   the `public-webhooks` persistence collection and the `WebhookPublicURLCard`
   UI): inbound webhooks are served by this server only, through the ordinary
-  per-DAG webhook token — there is no vendor-hosted public URL.
+  per-DAG webhook token — there is no vendor-hosted public URL;
+- the connector's **call path**: the relay used to hand the MCP server a
+  `remoteCalls` hook so that `dagu_execute` calls arriving from Dagu Cloud
+  could approve, reject or push back a step waiting for a person, gated by
+  `cloud.remote_access` and refusing in copy that pointed at the deleted
+  "Plan & features" page. With the relay gone the hook was always `nil`, so
+  the hook, its 403 and its `attemptId` rule were dead; local decisions keep
+  their own stale-attempt check (`attemptId`, when supplied, must name the
+  attempt the caller read).
 
 **Honest exception (decision D1).** The `WebhookPublic` *data model* in
 `internal/auth/webhook.go` and its encrypt-at-rest plumbing in

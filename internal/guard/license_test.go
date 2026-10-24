@@ -78,6 +78,18 @@ var scanTokens = []string{
 	"cloud.remote_access",
 	"cloud.report",
 	"DAGU_LICENSE_CLOUD_URL",
+	// Added by the fourth sync (2026-10-24), post-merge cleanup. Upstream
+	// grew a second way into the removed connector: a *call path* rather than
+	// a package. The cloud relay handed the MCP server a `remoteCalls` hook so
+	// that calls arriving from Dagu Cloud could decide steps waiting for a
+	// person, gated by the cloud `remote_access` setting, and answered a
+	// refusal with copy pointing at the deleted "Plan & features" page. With
+	// the relay deleted the hook was always nil — dead, but it kept the
+	// product name and a whole 403 story alive in the code, which is what the
+	// package-path tokens above cannot see.
+	"allowRemoteDecision",
+	"Remote approvals are off",
+	"remoteCalls",
 }
 
 // scanExtensions is the file scope from ruling R5.
@@ -228,6 +240,20 @@ var guardExceptions = []guardException{
 		File:   "FORK.md",
 		Token:  "WithCloudReport",
 		Reason: "removal record names the deleted server options so a rebase recognises them (plan §11.3 item 1)",
+	},
+	// The removal record also names the connector's *call path* (the fourth
+	// sync's post-merge cleanup): the hook type it handed the MCP server and
+	// the config key that gated it. This is the same category as the package
+	// names above — a rebase must recognise the deleted seam.
+	{
+		File:   "FORK.md",
+		Token:  "remoteCalls",
+		Reason: "removal record names the deleted cloud-relay hook into the MCP step-decision path so a rebase recognises the seam",
+	},
+	{
+		File:   "FORK.md",
+		Token:  "cloud.remote_access",
+		Reason: "removal record names the config key that gated the deleted remote-approvals path (plan §11.3 item 1)",
 	},
 }
 
