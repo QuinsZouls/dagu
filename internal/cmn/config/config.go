@@ -44,6 +44,9 @@ type Config struct {
 	Tunnel          TunnelConfig
 	Notices         []string
 	Warnings        []string
+	// WorkspaceAccessKeys lists the workspace access keys the configuration
+	// sets. Workspaces are removed in v3.0, which makes these keys unknown.
+	WorkspaceAccessKeys []string
 }
 
 // OpenCodeConfig configures the process-local managed OpenCode service.
@@ -62,11 +65,35 @@ type BrowserConfig struct {
 	// ClientCertificates are presented by every browser started on this
 	// host, after the certificates a step names itself.
 	ClientCertificates []BrowserClientCertificate
+	// TrustedCAs add server trust only for the hosts each authority names.
+	TrustedCAs []BrowserTrustedCA
 	// GuardClientCertificates sends a browser's other https: requests
 	// through the certificate proxy too, so the browser never asks the
 	// operating system for a client certificate. Unset, it is on whenever
 	// the browser presents certificates.
 	GuardClientCertificates *bool
+}
+
+// BrowserTrustedCA adds server certificate authorities for specific hosts.
+type BrowserTrustedCA struct {
+	Hosts  []string `json:"hosts"`
+	CAFile string   `json:"ca_file"`
+}
+
+// Validate rejects an authority without a file or valid host patterns.
+func (c BrowserTrustedCA) Validate() error {
+	if len(c.Hosts) == 0 {
+		return errors.New("hosts must list at least one host pattern")
+	}
+	for _, host := range c.Hosts {
+		if err := hostpattern.Validate(host); err != nil {
+			return err
+		}
+	}
+	if strings.TrimSpace(c.CAFile) == "" {
+		return errors.New("ca_file must name a PEM certificate authority file")
+	}
+	return nil
 }
 
 // BrowserClientCertificate is a TLS client certificate a browser presents to
@@ -237,6 +264,13 @@ type Server struct {
 	Audit              AuditConfig
 	SSE                SSEConfig
 	IPAccess           IPAccessConfig
+	// AllowedHosts lists host names the server answers to where no
+	// credential is needed: every request with auth mode none, and
+	// first-admin setup. Addresses, single-label names, and names under
+	// special-use local domains such as localhost, local, internal, and
+	// home.arpa are always accepted. Entries are exact names, ".example.com"
+	// for a domain and its subdomains, or "*" for any name.
+	AllowedHosts []string
 }
 
 // IPAccessConfig restricts HTTP access by client network address.
@@ -614,6 +648,10 @@ type Coordinator struct {
 	Advertise  string // Registry address (auto-detected if empty)
 	Port       int
 	HealthPort int // HTTP health check port (default: 8091, 0 disables)
+	// WorkerWaitTimeout is how long a dispatch with no healthy matching worker
+	// is held for one to register before the run fails. Default: 2m; 0 refuses
+	// such a dispatch at once.
+	WorkerWaitTimeout time.Duration
 }
 
 // Worker represents the worker configuration.
@@ -651,6 +689,11 @@ type Scheduler struct {
 	ZombieDetectionInterval time.Duration // Default: 45s; 0 disables
 	RetryFailureWindow      time.Duration // Default: 24h; 0 disables DAG-level retry scanning. Current limitation: the window is evaluated from the original DAG-run timestamp/day bucket, not the latest failed attempt timestamp.
 	FailureThreshold        int           // Default: 3
+	// WakeHold is how long at most the scheduler holds its ticks after the
+	// host wakes from sleep, pausing itself until the pause is cleared through
+	// the API, so definitions can be refreshed before the first tick. 0 (the
+	// default) never holds.
+	WakeHold time.Duration
 }
 
 // PostgresPoolConfig holds PostgreSQL connection pool settings for workers.
@@ -762,6 +805,9 @@ func (c *Config) validateScheduler() error {
 	if c.Scheduler.LockRetryInterval < 0 {
 		return fmt.Errorf("scheduler.lock_retry_interval must be >= 0")
 	}
+	if c.Scheduler.WakeHold < 0 {
+		return fmt.Errorf("scheduler.wake_hold must be >= 0")
+	}
 	if c.Scheduler.ZombieDetectionInterval < 0 {
 		return fmt.Errorf("scheduler.zombie_detection_interval must be >= 0")
 	}
@@ -794,6 +840,9 @@ func (c *Config) validateCoordinator() error {
 	}
 	if c.Coordinator.HealthPort != 0 && c.Coordinator.Port == c.Coordinator.HealthPort {
 		return fmt.Errorf("coordinator.port and coordinator.health_port must be different when health checks are enabled")
+	}
+	if c.Coordinator.WorkerWaitTimeout < 0 {
+		return fmt.Errorf("invalid coordinator.worker_wait_timeout: %s (must not be negative)", c.Coordinator.WorkerWaitTimeout)
 	}
 	return nil
 }

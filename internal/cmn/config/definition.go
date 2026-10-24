@@ -17,6 +17,7 @@ type Definition struct {
 	CheckUpdates       *bool        `mapstructure:"check_updates"`
 	TLS                *TLSDef      `mapstructure:"tls"`
 	CORSAllowedOrigins []string     `mapstructure:"cors_allowed_origins"`
+	AllowedHosts       []string     `mapstructure:"allowed_hosts"`
 	IPAccess           *IPAccessDef `mapstructure:"ip_access"`
 
 	// Core settings
@@ -111,6 +112,7 @@ type OpenCodeDef struct {
 type BrowserDef struct {
 	Sandbox                 *bool                         `mapstructure:"sandbox"`
 	ClientCertificates      []BrowserClientCertificateDef `mapstructure:"client_certificates"`
+	TrustedCAs              []BrowserTrustedCADef         `mapstructure:"trusted_cas"`
 	GuardClientCertificates *bool                         `mapstructure:"guard_client_certificates"`
 }
 
@@ -124,6 +126,13 @@ type BrowserClientCertificateDef struct {
 	CAFile         string   `mapstructure:"ca_file"`
 	Passphrase     string   `mapstructure:"passphrase"`
 	PassphraseFile string   `mapstructure:"passphrase_file"`
+}
+
+// BrowserTrustedCADef is a server certificate authority that browsers on
+// this host trust for the hosts it names.
+type BrowserTrustedCADef struct {
+	Hosts  []string `mapstructure:"hosts"`
+	CAFile string   `mapstructure:"ca_file"`
 }
 
 // DAGDiscoveryDef configures DAG definition discovery.
@@ -391,6 +400,9 @@ type CoordinatorDef struct {
 	Advertise  string `mapstructure:"advertise"` // Auto-detected if empty
 	Port       int    `mapstructure:"port"`
 	HealthPort int    `mapstructure:"health_port"`
+	// WorkerWaitTimeout is a duration string such as "2m". Default: 2m; "0"
+	// refuses a dispatch with no healthy matching worker at once.
+	WorkerWaitTimeout string `mapstructure:"worker_wait_timeout"`
 }
 
 // WorkerDef configures the worker.
@@ -435,6 +447,7 @@ type SchedulerDef struct {
 	HeartbeatInterval       string `mapstructure:"heartbeat_interval"`        // Deprecated: use proc.heartbeat_interval
 	StaleThreshold          string `mapstructure:"stale_threshold"`           // Deprecated: use proc.stale_threshold
 	FailureThreshold        int    `mapstructure:"failure_threshold"`         // Default: 3
+	WakeHold                string `mapstructure:"wake_hold"`                 // Default: 0, no hold after the host wakes
 }
 
 // QueueConfigDef configures global queue settings.

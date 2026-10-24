@@ -8,11 +8,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"maps"
+	"log/slog"
 	"net/http"
 	"slices"
-	"strconv"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/dagucloud/dagu/v2/api/v1"
@@ -20,6 +20,7 @@ import (
 	"github.com/dagucloud/dagu/v2/internal/auth"
 	"github.com/dagucloud/dagu/v2/internal/cmn/logger"
 	"github.com/dagucloud/dagu/v2/internal/cmn/logger/tag"
+	"github.com/dagucloud/dagu/v2/internal/intake"
 	"github.com/dagucloud/dagu/v2/internal/ir"
 	"github.com/dagucloud/dagu/v2/internal/persis"
 	profilepkg "github.com/dagucloud/dagu/v2/internal/profile"
@@ -780,7 +781,7 @@ func (a *API) TriggerWebhook(ctx context.Context, request api.TriggerWebhookRequ
 
 	// Enqueue directly from the API layer so accepted webhook payloads do not
 	// need to fit in a subprocess command line.
-	if err := a.enqueuePreparedDAGRun(ctx, dag, params, dagRunID, ir.TriggerTypeWebhook, profileName, false); err != nil {
+	if err := a.enqueuePreparedDAGRun(ctx, dag, params, dagRunID, ir.TriggerTypeWebhook, profileName, false, nil); err != nil {
 		logger.Error(ctx, "Webhook: failed to enqueue DAG run",
 			tag.DAG(dag.Name),
 			tag.Error(err),
@@ -916,7 +917,7 @@ func buildWebhookRequestRuntimeParams(
 		}
 	}
 
-	return buildWebhookRuntimeParams(payload, headers, nil), nil
+	return intake.WebhookRuntimeParams(payload, headers), nil
 }
 
 // requireWebhookManagement checks if webhook management is enabled and
@@ -1055,46 +1056,55 @@ func marshalWebhookPayload(ctx context.Context, body *api.TriggerWebhookJSONRequ
 // request headers. Header names are matched case-insensitively and emitted as
 // lowercase keys with []string values. Authorization is never forwarded.
 func marshalWebhookHeaders(ctx context.Context, allowList []string) (string, error) {
-	forwarded := make(map[string][]string)
-	if len(allowList) == 0 {
-		return "{}", nil
-	}
-
 	headers := requestHeadersFromContext(ctx)
-	if len(headers) == 0 {
-		return "{}", nil
-	}
-
-	for _, raw := range allowList {
-		headerName := ir.NormalizeWebhookForwardHeader(raw)
-		if headerName == "" || ir.IsDeniedWebhookForwardHeader(headerName) {
-			continue
-		}
-		values := headers[headerName]
-		if len(values) == 0 {
-			continue
-		}
-		forwarded[headerName] = append([]string(nil), values...)
-	}
-
-	encoded, err := json.Marshal(forwarded)
-	if err != nil {
-		return "", err
-	}
-	return string(encoded), nil
+	return intake.WebhookHeaders(allowList, func(name string) []string { return headers[name] })
 }
 
-func buildWebhookRuntimeParams(payload, headers string, extras map[string]string) string {
-	parts := []string{
-		fmt.Sprintf("WEBHOOK_PAYLOAD=%s", strconv.Quote(payload)),
-		fmt.Sprintf("WEBHOOK_HEADERS=%s", strconv.Quote(headers)),
-	}
+// webhookRestoreTimeout bounds moving a webhook back after a failed rename.
+// It outlasts the wait for a record lock left by a crashed process to be
+// recovered.
+const webhookRestoreTimeout = time.Minute
 
-	for _, key := range slices.Sorted(maps.Keys(extras)) {
-		if value := extras[key]; value != "" {
-			parts = append(parts, fmt.Sprintf("%s=%s", key, strconv.Quote(value)))
+// moveWebhookForRename moves a DAG's webhook to the DAG's new name before
+// the DAG itself moves, so a rename never succeeds with the webhook left
+// behind, where its local endpoint could no longer start the DAG. It reports
+// whether the DAG had a webhook to move.
+//
+// Upstream keeps these two helpers in webhooks_public.go; that file is the
+// Dagu Cloud relay and does not exist in this fork, while renaming a DAG's
+// webhook is a local feature, so they live here.
+func (a *API) moveWebhookForRename(ctx context.Context, oldName, newName string) (bool, error) {
+	if a.authService == nil || !a.authService.HasWebhookStore() {
+		return false, nil
+	}
+	err := a.authService.RenameWebhook(ctx, oldName, newName)
+	switch {
+	case err == nil:
+		return true, nil
+	case errors.Is(err, auth.ErrWebhookNotFound):
+		return false, nil
+	case errors.Is(err, auth.ErrWebhookAlreadyExists):
+		return false, &Error{
+			HTTPStatus: http.StatusConflict,
+			Code:       api.ErrorCodeAlreadyExists,
+			Message:    fmt.Sprintf("a webhook for DAG %s already exists; delete it before renaming", newName),
 		}
+	default:
+		return false, fmt.Errorf("failed to move webhook: %w", err)
 	}
+}
 
-	return strings.Join(parts, " ")
+// restoreWebhookAfterFailedRename moves a webhook back to its DAG's old name
+// when the DAG itself could not move. It runs even if the request was
+// cancelled, since the webhook would otherwise stay under the new name.
+func (a *API) restoreWebhookAfterFailedRename(ctx context.Context, oldName, newName string) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), webhookRestoreTimeout)
+	defer cancel()
+	if err := a.authService.RenameWebhook(ctx, newName, oldName); err != nil {
+		logger.Error(ctx, "Failed to move webhook back after a failed rename",
+			tag.Error(err),
+			slog.String("old_name", oldName),
+			slog.String("new_name", newName),
+		)
+	}
 }

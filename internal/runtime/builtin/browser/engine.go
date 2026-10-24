@@ -50,6 +50,16 @@ type engine interface {
 	// whenever the page loads a new document.
 	DocumentID(ctx context.Context) (string, error)
 	Extract(ctx context.Context, instruction string, schema json.RawMessage, timeout time.Duration) (json.RawMessage, error)
+	// Observe returns the elements the model finds for an instruction, the
+	// best match first, without acting on them.
+	Observe(ctx context.Context, instruction string, timeout time.Duration) ([]recordedAction, error)
+	// Upload gives files to a file input and reports how they reached it,
+	// as uploadDirect, uploadPicker, or uploadNearby. With an empty
+	// selector, the page's only file input gets them. Otherwise the element
+	// at selector gets them when it is a file input or holds exactly one;
+	// else a click on it opens a file picker that gets them; else the one
+	// file input nearest it does.
+	Upload(ctx context.Context, selector string, files []uploadFile, timeout time.Duration) (string, error)
 	WaitForSelector(ctx context.Context, selector string, timeout time.Duration) error
 	Screenshot(ctx context.Context) ([]byte, error)
 	CurrentURL(ctx context.Context) (string, error)
@@ -78,11 +88,16 @@ type engine interface {
 	// answers.
 	TakeCertificateEvents(ctx context.Context) ([]certproxy.Event, error)
 	// PageOutcome describes what the browser shows: a page, or the error
-	// page it shows in place of one it could not load.
+	// page it shows in place of one it could not load, and whether its host
+	// answered with a bot check.
 	PageOutcome(ctx context.Context) (pageOutcome, error)
 	// PendingConnections returns the connections the certificate proxy has
 	// not yet heard a site answer on, or nothing without a proxy.
 	PendingConnections(ctx context.Context) ([]certproxy.Pending, error)
+	// CertificateVerified reports whether the certificate proxy verified the
+	// server certificate of host on a route it still carries; false without
+	// a proxy.
+	CertificateVerified(ctx context.Context, host string) (bool, error)
 	Handle() browserHandle
 	// Detach releases the session while the browser keeps running.
 	Detach(ctx context.Context) error
@@ -105,12 +120,18 @@ type launchOptions struct {
 	// ClientCertificates are presented, through a proxy, to the hosts they
 	// name.
 	ClientCertificates []certproxy.Entry
+	// TrustedCAs add server trust, through the same proxy, to the hosts
+	// they name.
+	TrustedCAs []certproxy.TrustedCA
 	// Guard sends the browser's other https: requests through the proxy
 	// too.
 	Guard bool
 	// Warn reports what the launch could not set up as configured without
 	// failing.
 	Warn func(string)
+	// BrowserDir keeps what launches learn about browser executables; empty
+	// keeps nothing, so every headless launch learns it again.
+	BrowserDir string
 }
 
 // browserHandle locates a running browser.
@@ -143,6 +164,9 @@ type pageOutcome struct {
 	Title  string `json:"title"`
 	// Text is the start of the page's visible text.
 	Text string `json:"text"`
+	// BotCheck names the check the site answered with in place of the page,
+	// such as browserhost.BotCheckCloudflare, or is empty.
+	BotCheck string `json:"-"`
 }
 
 // pageSnapshot is the accessibility tree of a page.

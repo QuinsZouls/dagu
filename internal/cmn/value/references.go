@@ -8,6 +8,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"unicode"
 )
 
 // referenceKind classifies a placeholder found in a value string.
@@ -85,6 +86,17 @@ func scanReferences(raw string) []reference {
 func HasValueReference(raw string) bool {
 	for _, ref := range scanReferences(raw) {
 		if ref.Kind == referenceStrict || ref.Kind == referenceEval {
+			return true
+		}
+	}
+	return false
+}
+
+// HasAnyReference reports whether raw contains an unescaped ${...}, $NAME, or
+// $N reference anywhere in the text, in any form value resolution may expand.
+func HasAnyReference(raw string) bool {
+	for _, loc := range reVarSubstitution.FindAllStringIndex(raw, -1) {
+		if !isEscapedDollar(raw, loc[0]) {
 			return true
 		}
 	}
@@ -271,6 +283,24 @@ func validOutputPathSegment(segment string) bool {
 			continue
 		}
 		return false
+	}
+	return true
+}
+
+// validItemFieldSegment reports whether segment names a foreach item field
+// without quoting: a letter or underscore followed by letters, marks, digits,
+// or underscores, in any script.
+func validItemFieldSegment(segment string) bool {
+	if segment == "" {
+		return false
+	}
+	for i, r := range segment {
+		switch {
+		case unicode.IsLetter(r) || r == '_':
+		case i > 0 && (unicode.IsMark(r) || unicode.IsDigit(r)):
+		default:
+			return false
+		}
 	}
 	return true
 }

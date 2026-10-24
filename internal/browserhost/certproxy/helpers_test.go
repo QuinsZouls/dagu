@@ -77,6 +77,27 @@ func newTestCA(t *testing.T, name string) *testCA {
 	return &testCA{cert: cert, key: key}
 }
 
+// newSelfSigned returns a self-signed server certificate for host that is
+// not a CA, as an appliance presents, and its key.
+func newSelfSigned(t *testing.T, host string) (*x509.Certificate, crypto.Signer) {
+	t.Helper()
+	key := newKey(t, ecdsaKey)
+	template := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: host},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(24 * time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		DNSNames:     []string{host},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, template, template, key.Public(), key)
+	require.NoError(t, err)
+	cert, err := x509.ParseCertificate(der)
+	require.NoError(t, err)
+	return cert, key
+}
+
 func newKey(t *testing.T, kind keyKind) crypto.Signer {
 	t.Helper()
 	if kind == rsaKey {
@@ -186,10 +207,29 @@ func newFakeBrowser(t *testing.T) *fakeBrowser {
 // serveProxy runs Serve until the test ends.
 func serveProxy(t *testing.T, cfg Config) Ready {
 	t.Helper()
+	return runProxy(t, func(ctx context.Context, ready func(Ready)) error { return Serve(ctx, cfg, ready) })
+}
+
+// servePassing is serveProxy with public as the only authority whose sites
+// the guard takes as public.
+func servePassing(t *testing.T, cfg Config, public *testCA) Ready {
+	t.Helper()
+	return runProxy(t, func(ctx context.Context, ready func(Ready)) error { return serve(ctx, cfg, public.pool(), ready) })
+}
+
+// runProxy runs a proxy with run until the test ends.
+func runProxy(t *testing.T, run func(context.Context, func(Ready)) error) Ready {
+	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	ready := make(chan Ready, 1)
-	done := make(chan error, 1)
-	go func() { done <- Serve(ctx, cfg, func(r Ready) { ready <- r }) }()
+	// done is closed, not sent on, so both the wait below and the cleanup
+	// see Serve return.
+	done := make(chan struct{})
+	var serveErr error
+	go func() {
+		defer close(done)
+		serveErr = run(ctx, func(r Ready) { ready <- r })
+	}()
 	t.Cleanup(func() {
 		cancel()
 		<-done
@@ -197,8 +237,8 @@ func serveProxy(t *testing.T, cfg Config) Ready {
 	select {
 	case r := <-ready:
 		return r
-	case err := <-done:
-		t.Fatalf("Serve returned before it was ready: %v", err)
+	case <-done:
+		t.Fatalf("Serve returned before it was ready: %v", serveErr)
 	case <-time.After(10 * time.Second):
 		t.Fatal("Serve was not ready in time")
 	}
@@ -331,8 +371,8 @@ func (p *tunnelProxy) requests() []string {
 	return append([]string(nil), p.requested...)
 }
 
-// socksProxy is a SOCKS5 server, without authentication, that connects
-// every request to one address and records the address requested.
+// socksProxy is a SOCKS5 and SOCKS4 server, without authentication, that
+// connects every request to one address and records the address requested.
 type socksProxy struct {
 	addr      string
 	mu        sync.Mutex
@@ -363,6 +403,10 @@ func (p *socksProxy) serve(conn net.Conn, target string) {
 	// Greeting: version, method count, methods; answer "no authentication".
 	header := make([]byte, 2)
 	if _, err := io.ReadFull(reader, header); err != nil {
+		return
+	}
+	if header[0] == 4 {
+		p.serve4(conn, reader, target)
 		return
 	}
 	if _, err := io.ReadFull(reader, make([]byte, header[1])); err != nil {
@@ -401,6 +445,28 @@ func (p *socksProxy) serve(conn net.Conn, target string) {
 		return
 	}
 	_, _ = conn.Write([]byte{5, 0, 0, 1, 127, 0, 0, 1, 0, 0})
+	pipe(&readerConn{Conn: conn, reader: reader}, upstream)
+}
+
+// serve4 answers a SOCKS4 request past its version and command: the port,
+// the IPv4 address, and a user ID ending in a zero byte.
+func (p *socksProxy) serve4(conn net.Conn, reader *bufio.Reader, target string) {
+	request := make([]byte, 6)
+	if _, err := io.ReadFull(reader, request); err != nil {
+		return
+	}
+	if _, err := reader.ReadBytes(0); err != nil {
+		return
+	}
+	p.mu.Lock()
+	p.requested = append(p.requested, net.JoinHostPort(net.IP(request[2:]).String(), fmt.Sprint(int(request[0])<<8|int(request[1]))))
+	p.mu.Unlock()
+	upstream, err := net.Dial("tcp", target)
+	if err != nil {
+		_, _ = conn.Write([]byte{0, 91, 0, 0, 0, 0, 0, 0})
+		return
+	}
+	_, _ = conn.Write([]byte{0, 90, 0, 0, 0, 0, 0, 0})
 	pipe(&readerConn{Conn: conn, reader: reader}, upstream)
 }
 

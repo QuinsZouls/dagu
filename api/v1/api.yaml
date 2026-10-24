@@ -1100,6 +1100,9 @@ paths:
                 dagName:
                   type: string
                   description: "Optional DAG name override to use for the created dag-run"
+                workerSelector:
+                  allOf:
+                    - $ref: "#/components/schemas/WorkerSelectorOverride"
                 profile:
                   allOf:
                     - $ref: "#/components/schemas/RuntimeProfileOverride"
@@ -1223,6 +1226,9 @@ paths:
                 dagName:
                   type: string
                   description: "Optional DAG name override to use for the created dag-run"
+                workerSelector:
+                  allOf:
+                    - $ref: "#/components/schemas/WorkerSelectorOverride"
                 profile:
                   allOf:
                     - $ref: "#/components/schemas/RuntimeProfileOverride"
@@ -1320,6 +1326,9 @@ paths:
                 queue:
                   type: string
                   description: "Override the DAG-level queue definition"
+                workerSelector:
+                  allOf:
+                    - $ref: "#/components/schemas/WorkerSelectorOverride"
                 singleton:
                   type: boolean
                   description: "If true, prevent enqueuing if DAG is already running or queued (returns 409 conflict)"
@@ -2016,6 +2025,61 @@ paths:
               schema:
                 $ref: "#/components/schemas/Error"
 
+  /dag-run-activity:
+    get:
+      summary: "Summarize DAG-run activity"
+      description: |
+        Lists the DAG-runs created in a time window, newest first, one page at
+        a time. The first page also lists the DAGs whose latest run did not
+        succeed, runs still in progress (including ones created before the
+        window), queues with work, and the next scheduled runs. Without fromDate, the window is
+        the last `hours` hours, aligned to a 96th of its length. To load older
+        runs, pass the first page's from and to as fromDate and toDate, with
+        nextCursor as cursor.
+      operationId: "getDAGRunActivity"
+      tags:
+        - "dag-runs"
+      parameters:
+        - $ref: "#/components/parameters/RemoteNode"
+        - $ref: "#/components/parameters/Workspace"
+        - $ref: "#/components/parameters/DateTimeFrom"
+        - $ref: "#/components/parameters/DateTimeTo"
+        - name: "hours"
+          in: "query"
+          required: false
+          schema:
+            type: "integer"
+            minimum: 1
+            maximum: 48
+            default: 24
+          description: "Length of a window that ends now. Ignored when fromDate is set."
+        - name: "labels"
+          in: "query"
+          required: false
+          schema:
+            type: "string"
+          description: "Only include runs of DAGs that have ALL these comma-separated labels"
+        - $ref: "#/components/parameters/DAGRunListCursor"
+      responses:
+        "200":
+          description: "A successful response"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DAGRunActivity"
+        "400":
+          description: "The window, filters, or cursor are invalid"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        default:
+          description: "Generic error response"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
   /dag-runs:
     get:
       summary: "List all DAG-runs"
@@ -2100,6 +2164,9 @@ paths:
                   allOf:
                     - $ref: "#/components/schemas/RuntimeProfileOverride"
                   description: "Runtime profile to apply to this DAG-run. Set to an empty string or omit to run without a profile."
+                workerSelector:
+                  allOf:
+                    - $ref: "#/components/schemas/WorkerSelectorOverride"
                 params:
                   type: string
                   description: "Parameters to pass to the DAG-run in JSON format"
@@ -2231,6 +2298,9 @@ paths:
                 queue:
                   type: string
                   description: "Override the queue to use for this DAG-run"
+                workerSelector:
+                  allOf:
+                    - $ref: "#/components/schemas/WorkerSelectorOverride"
                 singleton:
                   type: boolean
                   description: "If true, prevent enqueuing if DAG is already running or queued (returns 409 conflict)"
@@ -5198,7 +5268,9 @@ paths:
         bearer token only, bearer token plus HMAC, or HMAC only.
 
         The request body is passed to the DAG as the WEBHOOK_PAYLOAD environment
-        variable. If the DAG configures `webhook.forward_headers`, selected
+        variable, and as a file named by WEBHOOK_PAYLOAD_FILE. A body too large
+        for one environment variable is passed only as the file. If the DAG
+        configures `webhook.forward_headers`, selected
         request headers are passed as the WEBHOOK_HEADERS environment variable.
         For safety, the `Authorization` header is never forwarded.
         The DAG run is enqueued and the endpoint returns immediately with the
@@ -6748,6 +6820,10 @@ paths:
               schema:
                 $ref: "#/components/schemas/Error"
 
+
+
+
+
   /dags/{fileName}/settings:
     get:
       summary: "Get DAG settings"
@@ -7315,7 +7391,7 @@ paths:
             type: string
         - name: type
           in: query
-          description: "Filter by event type (e.g., dag.run.failed, llm.usage.recorded)"
+          description: "Filter by event type (e.g., dag.run.failed, llm.usage.recorded). Without it, dag.run.updated entries are omitted."
           required: false
           schema:
             type: string
@@ -8199,6 +8275,16 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/Error"
+
+
+
+
+
+
+
+
+
+
 
   /wiki:
     get:
@@ -10548,6 +10634,29 @@ paths:
               schema:
                 $ref: "#/components/schemas/Error"
 
+  /workspaces/deprecation:
+    get:
+      summary: "List workspace settings removed in v3.0"
+      description: "Lists the workspace settings in use that stop applying when workspaces are removed in v3.0. Admin only."
+      operationId: "getWorkspaceDeprecation"
+      tags:
+        - "workspaces"
+      parameters:
+        - $ref: "#/components/parameters/RemoteNode"
+      responses:
+        "200":
+          description: "Workspace settings in use"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WorkspaceDeprecationResponse"
+        default:
+          description: "Generic error response"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
   /workspaces/{workspaceId}:
     get:
       summary: "Get workspace by ID"
@@ -11066,7 +11175,7 @@ components:
     DateTimeFrom:
       name: fromDate
       in: query
-      description: start datetime for filtering DAG-runs in ISO 8601 format with timezone
+      description: start of the time range for filtering DAG-runs, as a Unix timestamp in seconds
       required: false
       schema:
         $ref: "#/components/schemas/UnixTimestamp"
@@ -11074,7 +11183,7 @@ components:
     DateTimeTo:
       name: toDate
       in: query
-      description: end datetime for filtering DAG-runs in ISO 8601 format with timezone
+      description: end of the time range for filtering DAG-runs, as a Unix timestamp in seconds
       required: false
       schema:
         $ref: "#/components/schemas/UnixTimestamp"
@@ -11327,6 +11436,147 @@ components:
           description: "Opaque cursor for loading the next page of older DAG-runs"
       required:
         - dagRuns
+
+    DAGRunActivity:
+      type: object
+      description: "One page of DAG-run activity for a time window"
+      properties:
+        from:
+          type: integer
+          format: int64
+          description: "Window start as Unix seconds"
+        to:
+          type: integer
+          format: int64
+          description: "Window end as Unix seconds"
+        runs:
+          type: array
+          description: "Up to 100 runs created in the window, newest first"
+          items:
+            $ref: "#/components/schemas/DAGRunActivityRun"
+        nextCursor:
+          type: string
+          description: "Opaque cursor for loading the next page of older runs"
+        attention:
+          type: array
+          description: "First page only: the latest run of each DAG whose latest run was created in the window and did not succeed, newest first, at most 20"
+          items:
+            $ref: "#/components/schemas/DAGRunActivityRun"
+        active:
+          type: array
+          description: "First page only: runs still running, waiting, or queued, oldest first, at most 100, including up to 50 live runs created before the window"
+          items:
+            $ref: "#/components/schemas/DAGRunActivityRun"
+        upcoming:
+          type: array
+          description: "First page only: next scheduled runs, soonest first"
+          items:
+            $ref: "#/components/schemas/DAGRunActivityUpcoming"
+        queues:
+          type: array
+          description: "First page only: queues with runs running or waiting, the longest wait first, at most 20"
+          items:
+            $ref: "#/components/schemas/DAGRunActivityQueue"
+        diskUsedPercent:
+          type: integer
+          description: "First page only: how full the data directory's disk is, in percent; set only when it is at least 90 and the caller may view system status"
+      required:
+        - from
+        - to
+        - runs
+        - attention
+        - active
+        - upcoming
+        - queues
+
+    DAGRunActivityQueue:
+      type: object
+      description: "A queue with runs running or waiting"
+      properties:
+        name:
+          type: string
+        running:
+          type: integer
+          description: "Number of runs running; a lower bound when runningCapped is set"
+        runningCapped:
+          type: boolean
+          description: "True when reading running runs stopped early, so running is a lower bound"
+        maxConcurrency:
+          type: integer
+          description: "Maximum number of runs the queue runs at once"
+        queued:
+          type: integer
+          description: "Number of runs waiting; a lower bound when queuedCapped is set"
+        queuedCapped:
+          type: boolean
+          description: "True when counting stopped early, so queued is a lower bound"
+        nextQueuedAt:
+          type: integer
+          format: int64
+          description: "When the next run in line was queued, as Unix seconds"
+        blockedReason:
+          $ref: "#/components/schemas/DAGRunActivityQueueBlockedReason"
+      required:
+        - name
+        - running
+        - queued
+
+    DAGRunActivityQueueBlockedReason:
+      type: string
+      description: "Why queued runs cannot start: no healthy worker matches their selector, no healthy worker exists, or runs cannot be handed to workers"
+      enum:
+        - "noMatchingWorker"
+        - "noAvailableWorker"
+        - "workerDispatchUnavailable"
+
+    DAGRunActivityRun:
+      type: object
+      description: "One DAG-run in an activity summary"
+      properties:
+        name:
+          type: string
+          description: "DAG name"
+        dagRunId:
+          type: string
+        status:
+          $ref: "#/components/schemas/Status"
+        startedAt:
+          type: integer
+          format: int64
+          description: "Start as Unix seconds, or the queue time when the run has not started"
+        finishedAt:
+          type: integer
+          format: int64
+          description: "Finish as Unix seconds"
+        failedStep:
+          type: string
+          description: "First failed step; set on attention runs"
+        error:
+          type: string
+          description: "Error of the failed step or the run, shortened; set on attention runs"
+        queue:
+          type: string
+          description: "Queue the run runs or waits in; set on active runs"
+      required:
+        - name
+        - dagRunId
+        - status
+
+    DAGRunActivityUpcoming:
+      type: object
+      properties:
+        name:
+          type: string
+        fileName:
+          type: string
+        nextRun:
+          type: integer
+          format: int64
+          description: "Next scheduled run as Unix seconds"
+      required:
+        - name
+        - fileName
+        - nextRun
 
     ApproveStepRequest:
       type: object
@@ -11896,6 +12146,14 @@ components:
           format: date-time
           description: "When the webhook was last triggered"
 
+
+
+
+
+
+
+
+
     WebhookCreateResponse:
       type: object
       description: "Response when creating or regenerating a webhook (includes full token)"
@@ -12039,6 +12297,17 @@ components:
     NotificationProviderType:
       type: string
       description: "Notification delivery provider"
+      enum:
+        - email
+        - webhook
+        - slack
+        - telegram
+        - teams
+        - command
+
+    NotificationTargetProviderType:
+      type: string
+      description: "Provider for a DAG-local notification target. Local commands are reusable channels, not inline targets."
       enum:
         - email
         - webhook
@@ -12510,6 +12779,16 @@ components:
           type: string
           description: "Optional Teams message template. When omitted, Dagu sends the default notification text."
 
+    NotificationCommandTarget:
+      type: object
+      description: "Local shell command run by the Dagu server when this channel delivers a notification."
+      required:
+        - command
+      properties:
+        command:
+          type: string
+          description: "Shell command, run as written. Run values are exported as environment variables, including DAG_NAME, DAG_RUN_ID, STATUS, ERROR, and RUN_URL; Dagu does not substitute tokens such as {{dag.name}} into the command. EXECUTION_LOG is the path of a temporary file containing up to 1 MiB of the run log; Dagu removes that file after the command exits. Unix runs the command with sh -c and reads values as \"$ERROR\". Windows runs it with PowerShell and reads values as $env:ERROR."
+
     NotificationTargetInput:
       type: object
       description: "Notification target input"
@@ -12524,7 +12803,7 @@ components:
           type: string
           description: "Human-readable target name"
         type:
-          $ref: "#/components/schemas/NotificationProviderType"
+          $ref: "#/components/schemas/NotificationTargetProviderType"
         enabled:
           type: boolean
           description: "Whether this target receives notifications"
@@ -12559,7 +12838,7 @@ components:
           type: string
           description: "Human-readable target name"
         type:
-          $ref: "#/components/schemas/NotificationProviderType"
+          $ref: "#/components/schemas/NotificationTargetProviderType"
         enabled:
           type: boolean
           description: "Whether this target receives notifications"
@@ -12605,6 +12884,8 @@ components:
           $ref: "#/components/schemas/NotificationTelegramTargetInput"
         teams:
           $ref: "#/components/schemas/NotificationTeamsTargetInput"
+        command:
+          $ref: "#/components/schemas/NotificationCommandTarget"
 
     NotificationChannel:
       type: object
@@ -12638,6 +12919,8 @@ components:
           $ref: "#/components/schemas/NotificationTelegramTarget"
         teams:
           $ref: "#/components/schemas/NotificationTeamsTarget"
+        command:
+          $ref: "#/components/schemas/NotificationCommandTarget"
         createdAt:
           type: string
           format: date-time
@@ -13566,6 +13849,9 @@ components:
         reason:
           type: string
           description: "Operator-facing explanation shown while paused"
+        schedulerRunning:
+          type: boolean
+          description: "Whether a scheduler instance is running. Omitted when the server cannot tell."
       required:
         - paused
 
@@ -14198,6 +14484,9 @@ components:
             approvalResumePending:
               type: boolean
               description: "Whether a root run has a saved approval and ready work whose resume still needs to be accepted"
+            attemptId:
+              type: string
+              description: "Identifier of the attempt this status belongs to. Each retry of the DAG-run, including a resume after manual action, records a new attempt."
           required:
             - rootDAGRunName
             - rootDAGRunId
@@ -16169,6 +16458,12 @@ components:
         - expiresAt
         - user
 
+
+
+
+
+
+
     ChangePasswordRequest:
       type: object
       description: "Request body for changing password"
@@ -17051,6 +17346,12 @@ components:
       pattern: "^$|^[a-z0-9][a-z0-9._-]*$"
       description: "Runtime profile override. Empty string means no profile."
 
+    WorkerSelectorOverride:
+      type: object
+      additionalProperties:
+        type: string
+      description: "Worker labels this DAG-run requires. Replaces the DAG-level worker_selector for this run, including its \"local\" value, and is kept with the run so retries, reschedules, and queued dispatch route the same way. Not allowed for DAGs with approval steps."
+
     RuntimeProfileKey:
       type: string
       minLength: 1
@@ -17660,6 +17961,39 @@ components:
           type: array
           items:
             $ref: "#/components/schemas/WorkspaceResponse"
+
+    WorkspaceDeprecationResponse:
+      type: object
+      required:
+        - items
+      properties:
+        items:
+          type: array
+          description: "Workspace settings in use, ordered by kind and name"
+          items:
+            $ref: "#/components/schemas/WorkspaceDeprecationItem"
+
+    WorkspaceDeprecationItem:
+      type: object
+      required:
+        - kind
+        - name
+      properties:
+        kind:
+          type: string
+          enum:
+            - baseConfig
+            - secret
+            - profileEntry
+            - notificationRoute
+            - incidentPolicy
+            - configKey
+            - user
+            - apiKey
+            - wikiDirectory
+        name:
+          type: string
+          description: "The setting, such as a workspace, a secret and its workspace, or a username"
 
 # Apply security requirements globally
 security:

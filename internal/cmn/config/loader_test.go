@@ -170,12 +170,15 @@ func TestLoad_Env(t *testing.T) {
 		"DAGU_COORDINATOR_PORT":        "50099",
 		"DAGU_COORDINATOR_HEALTH_PORT": "50101",
 
+		"DAGU_COORDINATOR_WORKER_WAIT_TIMEOUT": "90s",
+
 		"DAGU_WORKER_ID":              "test-worker-123",
 		"DAGU_WORKER_MAX_ACTIVE_RUNS": "200",
 		"DAGU_WORKER_HEALTH_PORT":     "50102",
 
 		"DAGU_SCHEDULER_PORT":                      "9999",
 		"DAGU_SCHEDULER_ZOMBIE_DETECTION_INTERVAL": "90s",
+		"DAGU_SCHEDULER_WAKE_HOLD":                 "4m",
 
 		"DAGU_AUTH_OIDC_CLIENT_ID":     "test-client-id",
 		"DAGU_AUTH_OIDC_CLIENT_SECRET": "test-secret",
@@ -342,11 +345,12 @@ func TestLoad_Env(t *testing.T) {
 		},
 		Queues: Queues{Enabled: false},
 		Coordinator: Coordinator{
-			Enabled:    true,
-			Host:       "0.0.0.0",
-			Advertise:  "dagu-coordinator",
-			Port:       50099,
-			HealthPort: 50101,
+			Enabled:           true,
+			Host:              "0.0.0.0",
+			Advertise:         "dagu-coordinator",
+			Port:              50099,
+			HealthPort:        50101,
+			WorkerWaitTimeout: 90 * time.Second,
 		},
 		Worker: Worker{
 			ID:              "test-worker-123",
@@ -371,6 +375,7 @@ func TestLoad_Env(t *testing.T) {
 			ZombieDetectionInterval: 90 * time.Second,
 			RetryFailureWindow:      24 * time.Hour,
 			FailureThreshold:        3,
+			WakeHold:                4 * time.Minute,
 		},
 		Monitoring: MonitoringConfig{
 			Retention: 24 * time.Hour,
@@ -429,6 +434,29 @@ worker:
 
 	assert.Zero(t, cfg.Coordinator.HealthPort)
 	assert.Zero(t, cfg.Worker.HealthPort)
+}
+
+// The hold for a matching worker defaults to two minutes; "0" turns it into
+// an immediate refusal, and an unparsable value keeps the default.
+func TestLoad_WorkerWaitTimeout(t *testing.T) {
+	for name, tc := range map[string]struct {
+		yaml string
+		want time.Duration
+	}{
+		"default":  {yaml: "# minimal config", want: 2 * time.Minute},
+		"set":      {yaml: "coordinator:\n  worker_wait_timeout: 45s\n", want: 45 * time.Second},
+		"disabled": {yaml: "coordinator:\n  worker_wait_timeout: \"0\"\n", want: 0},
+		"invalid":  {yaml: "coordinator:\n  worker_wait_timeout: soon\n", want: 2 * time.Minute},
+	} {
+		t.Run(name, func(t *testing.T) {
+			configFile := filepath.Join(t.TempDir(), "config.yaml")
+			require.NoError(t, os.WriteFile(configFile, []byte(tc.yaml), 0600))
+
+			cfg := testLoad(t, WithConfigFile(configFile))
+
+			assert.Equal(t, tc.want, cfg.Coordinator.WorkerWaitTimeout)
+		})
+	}
 }
 
 func TestLoad_WorkerShutdownTimeout(t *testing.T) {
@@ -671,6 +699,19 @@ browser:
 	}, cfg.Browser.ClientCertificates)
 }
 
+func TestLoad_BrowserTrustedCAs(t *testing.T) {
+	dir := t.TempDir()
+	configFile := filepath.Join(dir, "config.yaml")
+	caFile := filepath.Join(dir, "ca.pem")
+	require.NoError(t, os.WriteFile(configFile, []byte("browser:\n  trusted_cas:\n    - hosts: [portal.example.com, '*.corp.example']\n      ca_file: "+caFile+"\n"), 0o600))
+	cfg := testLoad(t, WithConfigFile(configFile))
+	assert.Equal(t, []BrowserTrustedCA{{Hosts: []string{"portal.example.com", "*.corp.example"}, CAFile: caFile}}, cfg.Browser.TrustedCAs)
+	for _, value := range []string{"hosts: []\n      ca_file: ca.pem", "hosts: [https://portal.example.com]\n      ca_file: ca.pem", "hosts: [portal.example.com]"} {
+		err := loadWithErrorFromYAML(t, "browser:\n  trusted_cas:\n    - "+value+"\n")
+		require.ErrorContains(t, err, "browser.trusted_cas[0]")
+	}
+}
+
 // The certificate guard follows the browser's certificates unless the
 // config file or the environment turns it on or off.
 func TestLoad_BrowserGuardClientCertificates(t *testing.T) {
@@ -807,6 +848,7 @@ scheduler:
   lock_stale_threshold: 50s
   lock_retry_interval: 10s
   zombie_detection_interval: 60s
+  wake_hold: 3m
 `)
 
 	utcLoc, _ := time.LoadLocation("UTC")
@@ -961,10 +1003,11 @@ scheduler:
 			},
 		},
 		Coordinator: Coordinator{
-			Enabled:    true,
-			Host:       "coordinator.example.com",
-			Port:       8081,
-			HealthPort: 8091,
+			Enabled:           true,
+			Host:              "coordinator.example.com",
+			Port:              8081,
+			HealthPort:        8091,
+			WorkerWaitTimeout: 2 * time.Minute,
 		},
 		Worker: Worker{
 			ID:              "worker-1",
@@ -993,6 +1036,7 @@ scheduler:
 			ZombieDetectionInterval: 60 * time.Second,
 			RetryFailureWindow:      24 * time.Hour,
 			FailureThreshold:        3,
+			WakeHold:                3 * time.Minute,
 		},
 		Monitoring: MonitoringConfig{
 			Retention: 24 * time.Hour,
@@ -1663,6 +1707,49 @@ func TestLoad_OIDCWorkspaceAccessDefaultsToAll(t *testing.T) {
 	require.False(t, cfg.Server.Auth.OIDC.RoleMapping.WorkspaceAccessPolicyActive())
 }
 
+func TestLoad_WorkspaceAccessKeys(t *testing.T) {
+	t.Run("None", func(t *testing.T) {
+		cfg := loadFromYAML(t, "# minimal config")
+
+		require.Empty(t, cfg.WorkspaceAccessKeys)
+	})
+
+	t.Run("FromYAML", func(t *testing.T) {
+		cfg := loadFromYAML(t, `
+auth:
+  mode: builtin
+  oidc:
+    role_mapping:
+      default_workspace_access: all
+  proxy:
+    role_mapping:
+      workspace_mappings:
+        sre-team:
+          - workspace: payments
+            role: viewer
+      default_workspace_access: none
+`)
+
+		require.Equal(t, []string{
+			"auth.oidc.role_mapping.default_workspace_access",
+			"auth.proxy.role_mapping.workspace_mappings",
+			"auth.proxy.role_mapping.default_workspace_access",
+		}, cfg.WorkspaceAccessKeys)
+	})
+
+	t.Run("FromEnvironment", func(t *testing.T) {
+		cfg := loadWithEnv(t, "# minimal config", map[string]string{
+			"DAGU_AUTH_OIDC_WORKSPACE_MAPPINGS":       `{"sre-team":[{"workspace":"payments","role":"viewer"}]}`,
+			"DAGU_AUTH_OIDC_DEFAULT_WORKSPACE_ACCESS": "none",
+		})
+
+		require.Equal(t, []string{
+			"auth.oidc.role_mapping.workspace_mappings",
+			"auth.oidc.role_mapping.default_workspace_access",
+		}, cfg.WorkspaceAccessKeys)
+	})
+}
+
 func TestLoad_OIDCWorkspaceMappingCamelCaseKeyHints(t *testing.T) {
 	tests := []struct {
 		legacy string
@@ -2246,6 +2333,51 @@ ip_access:
 	})
 }
 
+func TestLoad_AllowedHosts(t *testing.T) {
+	t.Run("YAML", func(t *testing.T) {
+		cfg := loadFromYAML(t, `
+allowed_hosts:
+  - dagu.lan
+  - .corp.example
+`)
+
+		assert.Equal(t, []string{"dagu.lan", ".corp.example"}, cfg.Server.AllowedHosts)
+	})
+
+	t.Run("Environment", func(t *testing.T) {
+		cfg := loadWithEnv(t, "# empty", map[string]string{
+			"DAGU_ALLOWED_HOSTS": "dagu.lan, .corp.example",
+		})
+
+		assert.Equal(t, []string{"dagu.lan", ".corp.example"}, cfg.Server.AllowedHosts)
+	})
+
+	// A wildcard accepts every name even beside specific entries.
+	t.Run("WildcardWarning", func(t *testing.T) {
+		cfg := loadFromYAML(t, `
+auth:
+  mode: builtin
+allowed_hosts:
+  - dagu.lan
+  - "*"
+`)
+		require.Len(t, cfg.Warnings, 1)
+		assert.Contains(t, cfg.Warnings[0], "first-admin setup through DNS rebinding")
+	})
+
+	t.Run("WildcardWithoutAuthWarning", func(t *testing.T) {
+		cfg := loadFromYAML(t, `
+auth:
+  mode: none
+allowed_hosts:
+  - "*"
+`)
+		require.Len(t, cfg.Warnings, 1)
+		assert.Contains(t, cfg.Warnings[0], `auth.mode "none"`)
+		assert.Contains(t, cfg.Warnings[0], "execute workflows without authentication")
+	})
+}
+
 func TestLoad_AccessLogMode(t *testing.T) {
 	t.Run("AccessLogAll", func(t *testing.T) {
 		cfg := loadFromYAML(t, `
@@ -2796,6 +2928,30 @@ license:
 	t.Run("EnvOnly", func(t *testing.T) {
 		cfg := loadLegacy(t, "# no license block")
 		assertNoLicenseSurface(t, cfg)
+	})
+
+	// The Dagu Console block is legacy here too: it was added upstream next to
+	// `license:` and the fork ships neither, so it must be ignored like the
+	// license keys are. Names DAGU_CLOUD_* on purpose (guard allowlist, T9).
+	t.Run("YAMLCloudBlockIgnored", func(t *testing.T) {
+		for k, v := range map[string]string{
+			"DAGU_CLOUD_REPORT":           "runs",
+			"DAGU_CLOUD_REMOTE_ACCESS":    "developer",
+			"DAGU_CLOUD_REMOTE_APPROVALS": "true",
+		} {
+			t.Setenv(k, v)
+		}
+		cfg := loadLegacy(t, `
+cloud:
+  report: runs
+  remote_access: developer
+  remote_approvals: true
+`)
+		assertNoLicenseSurface(t, cfg)
+		_, cfgHasCloud := reflect.TypeOf(*cfg).FieldByName("Cloud")
+		require.False(t, cfgHasCloud, "config.Config must not have a Cloud field")
+		_, defHasCloud := reflect.TypeFor[Definition]().FieldByName("Cloud")
+		require.False(t, defHasCloud, "config.Definition must not have a Cloud field")
 	})
 }
 

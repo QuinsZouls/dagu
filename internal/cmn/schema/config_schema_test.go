@@ -43,6 +43,39 @@ func TestConfigSchemaTopLevelPropertiesCoverDefinition(t *testing.T) {
 	}
 }
 
+// TestConfigSchemaHasNoLicenseOrCloudSurface pins the fork's structural rule:
+// the license and Dagu Console configuration does not exist here. A stale
+// `license:` or `cloud:` block must keep loading silently (the loader is
+// non-strict), but neither the Go types nor the schema may grow the surface
+// back. This is the config half of FORK.md "What was removed".
+func TestConfigSchemaHasNoLicenseOrCloudSurface(t *testing.T) {
+	t.Parallel()
+
+	var doc struct {
+		Properties  map[string]json.RawMessage `json:"properties"`
+		Definitions map[string]json.RawMessage `json:"definitions"`
+	}
+	require.NoError(t, json.Unmarshal(ConfigSchemaJSON, &doc))
+
+	for _, name := range []string{"License", "Cloud", "LicenseConfig", "CloudConfig",
+		"RemoteAccessLevel", "ReportLevel"} {
+		for _, typ := range []reflect.Type{
+			reflect.TypeFor[config.Config](),
+			reflect.TypeFor[config.Definition](),
+		} {
+			_, found := typ.FieldByName(name)
+			require.Falsef(t, found, "%s must not declare a %s field", typ.Name(), name)
+		}
+	}
+
+	for _, key := range []string{"license", "cloud"} {
+		require.NotContainsf(t, doc.Properties, key,
+			"config schema must not declare the %q property", key)
+		require.NotContainsf(t, doc.Definitions, key+"Def",
+			"config schema must not declare the %q definition", key+"Def")
+	}
+}
+
 func TestConfigSchemaCheckUpdatesValidation(t *testing.T) {
 	t.Parallel()
 

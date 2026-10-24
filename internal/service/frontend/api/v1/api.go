@@ -52,6 +52,7 @@ import (
 	"github.com/dagucloud/dagu/v2/internal/view"
 	"github.com/dagucloud/dagu/v2/internal/wiki"
 	"github.com/dagucloud/dagu/v2/internal/workspace"
+	"github.com/dagucloud/dagu/v2/internal/workspace/deprecation"
 	"github.com/getkin/kin-openapi/openapi3"
 	"github.com/getkin/kin-openapi/openapi3filter"
 	"github.com/go-chi/chi/v5"
@@ -81,7 +82,7 @@ type API struct {
 	coordinatorCli       coordinator.Client
 	serviceRegistry      serviceregistry.ServiceRegistry
 	subCmdBuilder        *launcher.SubCmdBuilder
-	resourceService      *resource.Service
+	resourceService      resourceMonitor
 	authService          AuthService
 	auditService         *audit.Service
 	eventService         *eventstore.Service
@@ -109,6 +110,7 @@ type API struct {
 	baseConfigProvider   dagsettings.BaseConfigProvider
 	oidcRoleMapping      func() config.OIDCRoleMapping
 	openCodeHost         *opencodehost.Host
+	workspaceDeprecation deprecation.Sources
 }
 
 type processRepository interface {
@@ -116,6 +118,12 @@ type processRepository interface {
 	CountAliveByDAGName(ctx context.Context, groupName, dagName string) (int, error)
 	IsAttemptAlive(ctx context.Context, groupName string, dagRun ir.DAGRunRef, attemptID string) (bool, error)
 	ListAllAlive(ctx context.Context) (map[string][]ir.DAGRunRef, error)
+}
+
+// resourceMonitor serves the system resource samples the server collects.
+type resourceMonitor interface {
+	GetHistory(duration time.Duration) *resource.ResourceHistory
+	DiskUsedPercent() (float64, bool)
 }
 
 type NotificationService interface {
@@ -132,7 +140,8 @@ type NotificationService interface {
 	SaveChannel(ctx context.Context, channel *notificationmodel.Channel, updatedBy string) (*notificationmodel.Channel, error)
 	DeleteChannel(ctx context.Context, channelID string) error
 	SendChannelTest(ctx context.Context, channelID string) ([]notificationservice.TestResult, error)
-	SendTest(ctx context.Context, dagName, targetID string, eventType eventstore.EventType) ([]notificationservice.TestResult, error)
+	SendTest(ctx context.Context, dagName, targetID string, eventType eventstore.EventType, opts ...notificationservice.TestOption) ([]notificationservice.TestResult, error)
+	CommandChannelsEnabled() bool
 }
 
 type IncidentService interface {
@@ -185,6 +194,7 @@ type AuthService interface {
 	ToggleWebhook(ctx context.Context, dagName string, enabled bool) (*auth.Webhook, error)
 	ValidateWebhookToken(ctx context.Context, dagName, token string) (*auth.Webhook, error)
 	HasWebhookStore() bool
+	RenameWebhook(ctx context.Context, oldName, newName string) error
 	// Setup
 	CountUsers(ctx context.Context) (int64, error)
 }
@@ -323,6 +333,14 @@ func WithWorkspaceStore(s workspace.Store) APIOption {
 	}
 }
 
+// WithWorkspaceDeprecation sets where the workspace settings that v3.0 stops
+// applying are read from.
+func WithWorkspaceDeprecation(src deprecation.Sources) APIOption {
+	return func(a *API) {
+		a.workspaceDeprecation = src
+	}
+}
+
 // WithOIDCRoleMapping sets the source used for current OIDC policy metadata.
 func WithOIDCRoleMapping(load func() config.OIDCRoleMapping) APIOption {
 	return func(a *API) {
@@ -420,9 +438,12 @@ func New(
 		coordinatorCli:      cc,
 		serviceRegistry:     sr,
 		metricsRegistry:     mr,
-		resourceService:     rs,
 		defaultExecMode:     cfg.DefaultExecMode,
 		leaseStaleThreshold: dagrun.DefaultStaleLeaseThreshold,
+	}
+	// A nil service must leave the field nil, not a typed nil.
+	if rs != nil {
+		a.resourceService = rs
 	}
 
 	for _, opt := range opts {
@@ -824,10 +845,20 @@ func (a *API) isAllowed(perm config.Permission) error {
 	return nil
 }
 
+// rolesApply reports whether the caller's role limits the request: on a
+// server with users of its own, and always for a user Dagu Cloud vouches for.
+func (a *API) rolesApply(ctx context.Context) bool {
+	if a.authService != nil {
+		return true
+	}
+	user, ok := auth.UserFromContext(ctx)
+	return ok && user.AuthProvider == auth.AuthProviderCloud
+}
+
 // requireAdmin checks if the current user has admin role.
-// Returns nil if auth is not enabled (authService is nil).
+// Returns nil when roles do not apply to the caller (see rolesApply).
 func (a *API) requireAdmin(ctx context.Context) error {
-	if a.authService == nil {
+	if !a.rolesApply(ctx) {
 		return nil
 	}
 	user, ok := auth.UserFromContext(ctx)
@@ -841,9 +872,9 @@ func (a *API) requireAdmin(ctx context.Context) error {
 }
 
 // requireManagerOrAbove checks if the current user has manager or admin role.
-// Returns nil if auth is not enabled (authService is nil).
+// Returns nil when roles do not apply to the caller (see rolesApply).
 func (a *API) requireManagerOrAbove(ctx context.Context) error {
-	if a.authService == nil {
+	if !a.rolesApply(ctx) {
 		return nil
 	}
 	user, ok := auth.UserFromContext(ctx)
@@ -857,9 +888,9 @@ func (a *API) requireManagerOrAbove(ctx context.Context) error {
 }
 
 // requireDeveloperOrAbove checks if the current user has developer, manager, or admin role.
-// Returns nil if auth is not enabled (authService is nil).
+// Returns nil when roles do not apply to the caller (see rolesApply).
 func (a *API) requireDeveloperOrAbove(ctx context.Context) error {
-	if a.authService == nil {
+	if !a.rolesApply(ctx) {
 		return nil
 	}
 	user, ok := auth.UserFromContext(ctx)
@@ -909,7 +940,7 @@ func (a *API) requireDAGWrite(ctx context.Context) error {
 	if !a.config.Server.Permissions[config.PermissionWriteDAGs] {
 		return errPermissionDenied
 	}
-	if a.authService != nil {
+	if a.rolesApply(ctx) {
 		user, ok := auth.UserFromContext(ctx)
 		if !ok {
 			return errAuthRequired
@@ -1037,6 +1068,7 @@ func mergeAuditSourceDetails(details map[string]any, source *audit.SourceContext
 	put("subject_type", source.SubjectType)
 	put("subject_id", source.SubjectID)
 	put("subject_name", source.SubjectName)
+	put("cloud_workspace", source.CloudWorkspace)
 	put("mcp_tool", source.MCPTool)
 	put("mcp_action", source.MCPAction)
 	if len(source.CredentialAllowedSurfaces) > 0 {

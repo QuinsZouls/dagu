@@ -16,10 +16,19 @@ import (
 	"github.com/dagucloud/dagu/v2/internal/ir"
 	"github.com/dagucloud/dagu/v2/internal/persis"
 	queuedomain "github.com/dagucloud/dagu/v2/internal/queue"
+	"github.com/dagucloud/dagu/v2/internal/spec"
 )
+
+// ErrInvalidRun marks a webhook run that cannot start: the DAG does not build,
+// or the payload does not satisfy the DAG's start params.
+var ErrInvalidRun = errors.New("the run cannot start")
 
 // EnqueueWebhookRun enqueues a webhook-triggered run while preserving the same
 // runtime-param semantics as direct webhook execution.
+//
+// The function is idempotent: if a run with the same ID already exists, it
+// returns nil. An error wrapping [ErrInvalidRun] means the DAG or the
+// params cannot start a run.
 func EnqueueWebhookRun(
 	ctx context.Context,
 	dagRunRepository *persis.DAGRunRepository,
@@ -27,9 +36,12 @@ func EnqueueWebhookRun(
 	baseLogDir string,
 	baseArtifactDir string,
 	baseConfig string,
+	workspaceBaseConfigDir string,
+	definitionID string,
 	dag *ir.DAG,
 	runID string,
 	params string,
+	profileName string,
 	now time.Time,
 ) error {
 	dagRun := ir.NewDAGRunRef(dag.Name, runID)
@@ -44,12 +56,18 @@ func EnqueueWebhookRun(
 		return fmt.Errorf("failed to check existing webhook run: %w", err)
 	}
 
-	fullDAG, err := rehydrateExecutionDAG(ctx, dag, params, baseConfig, "")
+	fullDAG, err := rehydrateExecutionDAG(ctx, dag, params, baseConfig, workspaceBaseConfigDir)
 	if err != nil {
-		return fmt.Errorf("failed to load full DAG for webhook enqueue: %w", err)
+		return fmt.Errorf("%w: %w", ErrInvalidRun, err)
 	}
 	if fullDAG == nil {
 		return fmt.Errorf("failed to load full DAG for webhook enqueue: DAG is nil")
+	}
+	if len(fullDAG.BuildErrors) > 0 {
+		return fmt.Errorf("%w: %w", ErrInvalidRun, errors.Join(fullDAG.BuildErrors...))
+	}
+	if err := spec.ValidateStartParams(fullDAG.DefaultParams, spec.StartParamInput{RawParams: params}); err != nil {
+		return fmt.Errorf("%w: %w", ErrInvalidRun, err)
 	}
 
 	dagCopy := fullDAG.Clone()
@@ -63,6 +81,8 @@ func EnqueueWebhookRun(
 		LogBaseDir:       baseLogDir,
 		ArtifactBaseDir:  baseArtifactDir,
 		TriggerType:      ir.TriggerTypeWebhook,
+		ProfileName:      profileName,
+		DefinitionID:     definitionID,
 		Now:              func() time.Time { return now },
 	})
 	if err != nil {

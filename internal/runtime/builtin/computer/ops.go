@@ -39,6 +39,11 @@ const (
 	// defaultPersonWait bounds how long a step waits for one to stop.
 	defaultIdlePoll   = 500 * time.Millisecond
 	defaultPersonWait = time.Hour
+	// defaultScreenPoll spaces the checks of a screen waiting for a person
+	// to unlock it, and defaultScreenWait bounds that wait for a step with
+	// no timeout.
+	defaultScreenPoll = 2 * time.Second
+	defaultScreenWait = 24 * time.Hour
 	// artifactLongEdge keeps saved screenshots readable at a modest size.
 	artifactLongEdge = 1920
 	finalShotLabel   = "final"
@@ -86,6 +91,11 @@ type run struct {
 	// answers holds the values people gave to ask operations.
 	answers map[string]string
 	outputs map[string]any
+	// maximize is whether the operation running maximizes the front window
+	// before it looks at the screen, and fitted are the windows this
+	// attempt already maximized or found it could not.
+	maximize bool
+	fitted   map[uint64]bool
 }
 
 func newRun(ctx context.Context, e *computerExecutor) (*run, error) {
@@ -140,6 +150,7 @@ func newRun(ctx context.Context, e *computerExecutor) (*run, error) {
 		system:      e.system,
 		answers:     map[string]string{},
 		outputs:     map[string]any{},
+		fitted:      map[uint64]bool{},
 	}
 	if r.variables == nil {
 		r.variables = map[string]string{}
@@ -156,6 +167,14 @@ func (r *run) execute(ctx context.Context) error {
 	}
 	for i := start; i < len(r.cfg.Do); i++ {
 		op := r.cfg.Do[i]
+		r.maximize = r.cfg.maximizes(op.maximize())
+		if op.looksAtScreen() {
+			began, before := time.Now(), r.usage
+			if err := r.fit(ctx, i); err != nil {
+				r.reportFailure(i, op.kind(), op.subject(), err, began, before)
+				return r.fail(ctx, i, op.kind(), err)
+			}
+		}
 		if op.When != nil {
 			began, before := time.Now(), r.usage
 			// A statement is judged once; an exact check keeps looking for a
@@ -255,6 +274,9 @@ func (r *run) start(ctx context.Context) (int, error) {
 		})
 	}
 
+	if err := r.awaitUnlock(ctx); err != nil {
+		return 0, err
+	}
 	lockDir := r.exec.desktopLock
 	if lockDir == "" {
 		lockDir = filepath.Join(r.computerDir, desktopLockName)
@@ -269,6 +291,7 @@ func (r *run) start(ctx context.Context) (int, error) {
 		return 0, fmt.Errorf("open the desktop: %w", err)
 	}
 	r.driver = driver
+	r.driver.ProtectApps(r.exec.protectedApps...)
 	r.driver.AssumeInputSent(r.lease.lastInput())
 	if cursor > 0 {
 		r.timeline.Lifecycle(agentstep.StatusRunning, "Resumed after input")
@@ -332,7 +355,7 @@ func (r *run) extract(ctx context.Context, index int, spec extractSpec, timeout 
 	pins := pinnedBindings(spec, r.system)
 	if choice != aiEveryRun {
 		device, ok := r.cache.Lookup(key)
-		if ok && device.Version != recordingVersion {
+		if ok && !replayable(device.Version) {
 			r.cache.Drop(key)
 			device, ok = recording{}, false
 		}
@@ -617,7 +640,7 @@ func (r *run) elementsReader() (desktop.Elements, error) {
 	els, err := r.exec.openElements()
 	if err != nil {
 		if errors.Is(err, desktop.ErrElementsUnsupported) {
-			return nil, fmt.Errorf("exact checks need 64-bit Windows: %w", err)
+			return nil, fmt.Errorf("exact checks need macOS or 64-bit Windows: %w", err)
 		}
 		return nil, fmt.Errorf("open the elements: %w", err)
 	}
@@ -796,6 +819,37 @@ func (r *run) awaitPerson(ctx context.Context) error {
 		r.timeline.Lifecycle(agentstep.StatusRunning, fmt.Sprintf("Nobody has used the desktop for %s; continuing", idle))
 	}
 	return err
+}
+
+// awaitUnlock waits while the desktop is unusable only until a person
+// unlocks it, as when a run caught up on wake starts on the lock screen.
+// Any other problem is left for opening the desktop to report. The step's
+// timeout bounds the wait; a step without one gives up after screenWait.
+func (r *run) awaitUnlock(ctx context.Context) error {
+	diag := r.exec.checkDesktop()
+	if !diag.AwaitsPerson() {
+		return nil
+	}
+	r.timeline.Waiting(waitReasonScreen, "Waiting for the screen to be unlocked: "+diag.Err().Error())
+	// A deadline the step inherits from its DAG may be later than the cap,
+	// so only the step's own timeout replaces it.
+	waitCtx := ctx
+	if r.exec.step.Timeout <= 0 {
+		var cancel context.CancelFunc
+		waitCtx, cancel = context.WithTimeout(ctx, r.exec.screenWait)
+		defer cancel()
+	}
+	for diag.AwaitsPerson() {
+		if err := sleep(waitCtx, r.exec.screenPoll); err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			return fmt.Errorf("open the desktop after waiting %s: %w", stringutil.FormatDuration(r.exec.screenWait), diag.Err())
+		}
+		diag = r.exec.checkDesktop()
+	}
+	r.timeline.Lifecycle(agentstep.StatusRunning, "The screen is unlocked; continuing")
+	return nil
 }
 
 // forgetReplays settles the replay cache of a failed step. An operation that

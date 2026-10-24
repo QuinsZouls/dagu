@@ -2807,6 +2807,18 @@
         },
         {
           "if": {
+            "properties": { "action": { "const": "clickhouse.query" } },
+            "required": ["action"]
+          },
+          "then": {
+            "required": ["with"],
+            "properties": {
+              "with": { "$ref": "#/definitions/clickhouseQueryActionConfig" }
+            }
+          }
+        },
+        {
+          "if": {
             "properties": { "action": { "const": "mail.send" } },
             "required": ["action"]
           },
@@ -3362,7 +3374,7 @@
         },
         "endpoint": {
           "type": "string",
-          "description": "OTLP endpoint URL for exporting traces. Supports both gRPC (e.g., http://localhost:4317) and HTTP (e.g., http://localhost:4318/v1/traces) protocols."
+          "description": "OTLP endpoint for exporting traces. An endpoint that ends with /v1/traces uses OTLP/HTTP (e.g., http://localhost:4318/v1/traces or localhost:4318/v1/traces); for a URL, the scheme selects HTTP or HTTPS. Any other value is a gRPC host:port (e.g., localhost:4317)."
         },
         "headers": {
           "type": "object",
@@ -4700,6 +4712,78 @@
       },
       "description": "SQLite executor configuration for database operations. Uses pure Go SQLite with automatic pragmas: foreign_keys=ON, busy_timeout=5000."
     },
+    "clickhouseQueryActionConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["url"],
+      "oneOf": [{ "required": ["query"] }, { "required": ["file"] }],
+      "properties": {
+        "url": {
+          "type": "string",
+          "minLength": 1,
+          "description": "ClickHouse HTTP endpoint, such as http://localhost:8123 or https://host:8443. Must not hold credentials or a query string."
+        },
+        "user": {
+          "type": "string",
+          "description": "ClickHouse user, sent in the X-ClickHouse-User header."
+        },
+        "password": {
+          "type": "string",
+          "description": "Password of the user, sent in the X-ClickHouse-Key header. Use a secret."
+        },
+        "database": {
+          "type": "string",
+          "description": "Default database. A script selects it once with USE, so a USE in the script takes effect for later statements."
+        },
+        "query": {
+          "type": "string",
+          "minLength": 1,
+          "description": "SQL to run. It may hold several statements separated by semicolons; they run in order and the step stops at the first error."
+        },
+        "file": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Path of a .sql file to run instead of query. A relative path is resolved against the step working directory."
+        },
+        "params": {
+          "type": "object",
+          "additionalProperties": true,
+          "description": "Server-side query parameters. Each entry is bound to the {name:Type} placeholder of the same name."
+        },
+        "settings": {
+          "type": "object",
+          "additionalProperties": {
+            "type": ["string", "number", "boolean"]
+          },
+          "description": "ClickHouse settings applied to every statement, such as readonly: 1 or max_execution_time: 30."
+        },
+        "output_format": {
+          "type": "string",
+          "enum": ["jsonl", "json", "csv"],
+          "default": "jsonl",
+          "description": "Result format for statements without their own FORMAT clause. jsonl is JSONEachRow; json is a JSON array of row objects; csv is CSV."
+        },
+        "headers": {
+          "type": ["boolean", "string"],
+          "description": "Include a header row in CSV output (CSVWithNames). A string is a ${...} reference resolved when the step runs."
+        },
+        "timeout": {
+          "type": ["integer", "string"],
+          "minimum": 0,
+          "default": 60,
+          "description": "Timeout of the whole step in seconds. 0 disables it. Default: 60. A string is a ${...} reference resolved when the step runs."
+        },
+        "tls_skip_verify": {
+          "type": ["boolean", "string"],
+          "description": "Skip verification of the server certificate for https URLs. A string is a ${...} reference resolved when the step runs."
+        },
+        "tls_ca": {
+          "type": "string",
+          "description": "Path to a PEM bundle of additional root CAs trusted for https URLs. A relative path is resolved against the step working directory."
+        }
+      },
+      "description": "Configuration for action: clickhouse.query. Statements run over the ClickHouse HTTP interface. Exactly one of query and file is required."
+    },
     "redisConnectionConfig": {
       "type": "object",
       "properties": {
@@ -5089,8 +5173,57 @@
     "harnessNamedDefinition": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["binary"],
       "allOf": [
+        {
+          "if": {"required": ["transport"]},
+          "then": {
+            "required": ["protocol"],
+            "properties": {"protocol": {"const": "acp"}}
+          }
+        },
+        {
+          "if": {
+            "required": ["transport"],
+            "properties": {"transport": {"enum": ["websocket", "http"]}}
+          },
+          "then": {
+            "required": ["url", "cwd"],
+            "not": {"anyOf": [
+              {"required": ["binary"]},
+              {"required": ["prefix_args"]},
+              {"required": ["option_flags"]},
+              {"required": ["flag_style"]}
+            ]}
+          },
+          "else": {
+            "required": ["binary"],
+            "not": {"anyOf": [
+              {"required": ["url"]},
+              {"required": ["headers"]},
+              {"required": ["cwd"]},
+              {"required": ["ca_file"]}
+            ]}
+          }
+        },
+        {
+          "if": {"required": ["bearer_subprotocol"]},
+          "then": {"properties": {"transport": {"const": "websocket"}}, "required": ["transport"]}
+        },
+        {
+          "if": {
+            "properties": {"protocol": {"const": "acp"}},
+            "required": ["protocol"]
+          },
+          "then": {
+            "not": {
+              "anyOf": [
+                {"required": ["prompt_mode"]},
+                {"required": ["prompt_flag"]},
+                {"required": ["prompt_position"]}
+              ]
+            }
+          }
+        },
         {
           "if": {
             "properties": {
@@ -5115,6 +5248,36 @@
         }
       ],
       "properties": {
+        "transport": {
+          "type": "string",
+          "enum": ["stdio", "websocket", "http"],
+          "description": "ACP transport: stdio (default), websocket (ws/wss), or http (Streamable HTTP)."
+        },
+        "url": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Remote endpoint matching the transport: ws/wss or http/https. Supports workflow variable references."
+        },
+        "cwd": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Absolute working directory on the remote agent host."
+        },
+        "headers": {
+          "type": "object",
+          "additionalProperties": {"type": "string"},
+          "description": "Remote request headers, such as Authorization. Values support workflow variable references."
+        },
+        "ca_file": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Optional PEM CA roots for this remote connection, in addition to system roots. Relative paths use the local step working directory."
+        },
+        "bearer_subprotocol": {
+          "type": "boolean",
+          "default": false,
+          "description": "Opt in to bearer.<token> WebSocket subprotocol authentication for compatible bridges. Tokens must be valid HTTP tokens; keep disabled when Authorization headers suffice."
+        },
         "binary": {
           "type": "string",
           "description": "CLI binary name or path for the custom harness."
@@ -5125,6 +5288,11 @@
             "type": "string"
           },
           "description": "Arguments that always appear before prompt placement and runtime flags."
+        },
+        "protocol": {
+          "type": "string",
+          "enum": ["cli", "acp"],
+          "description": "Communication protocol. Defaults to cli; acp connects to an ACP agent using the selected transport."
         },
         "prompt_mode": {
           "type": "string",
@@ -6653,6 +6821,7 @@
             "browser.extract",
             "browser.run",
             "chat.completion",
+            "clickhouse.query",
             "computer.extract",
             "computer.run",
             "container.run",
@@ -7554,10 +7723,11 @@
           "items": { "$ref": "#/definitions/browserOperation" },
           "description": "Operations run in order in one browser session."
         },
+        "ai": { "$ref": "#/definitions/browserAI" },
         "cache": {
           "type": "boolean",
           "default": true,
-          "description": "Record the act operations of a step that succeeds and replay them on later runs without a model call."
+          "description": "Set false to ask the model every run, the same as ai: every_run. Set ai or cache, not both."
         },
         "llm": {
           "$ref": "#/definitions/standardLLMConfig",
@@ -7568,6 +7738,12 @@
       },
       "description": "Configuration for action: browser.run. Extract operations publish their schema fields as step outputs."
     },
+    "browserAI": {
+      "type": "string",
+      "enum": ["every_run", "on_miss", "never"],
+      "default": "on_miss",
+      "description": "How much the model decides for act operations and uploads with into: every_run asks it every run; on_miss replays the acts and uploads of a step that succeeded while the page shows their elements and lets the model repair a replay that fails; never replays only, fails the step when there is no recording or a replay fails, and needs no llm when nothing in the step can call the model. A step under never refuses extract and statement conditions."
+    },
     "browserOptions": {
       "type": "object",
       "additionalProperties": false,
@@ -7575,7 +7751,7 @@
         "headless": {
           "type": "boolean",
           "default": true,
-          "description": "Run Chrome without a window."
+          "description": "Run Chrome without a window. Pages see the user agent the same Chrome sends with one, and a screen that holds the window."
         },
         "executable": {
           "type": "string",
@@ -7724,6 +7900,7 @@
       "oneOf": [
         { "required": ["goto"] },
         { "required": ["act"] },
+        { "required": ["upload"] },
         { "required": ["extract"] },
         { "required": ["expect"] },
         { "required": ["wait"] },
@@ -7745,14 +7922,50 @@
               "required": ["instruction"],
               "properties": {
                 "instruction": { "type": "string", "minLength": 1 },
+                "ai": {
+                  "$ref": "#/definitions/browserAI",
+                  "description": "How much the model decides for this act, in place of with.ai."
+                },
                 "cache": {
                   "type": "boolean",
-                  "description": "Set false to disable the replay cache for this operation. Has no effect when with.cache is false."
+                  "description": "Set false to ask the model every run for this act, the same as ai: every_run. Set ai or cache, not both."
                 }
               }
             }
           ],
           "description": "Perform an action described in natural language, such as clicking or typing. Reference variables as %name%."
+        },
+        "upload": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["files"],
+          "properties": {
+            "files": {
+              "oneOf": [
+                { "type": "string", "minLength": 1 },
+                {
+                  "type": "array",
+                  "minItems": 1,
+                  "items": { "type": "string", "minLength": 1 }
+                }
+              ],
+              "description": "Files to upload, each up to 50 MB: a path or glob pattern relative to the step's working directory, several one per line, or a value an earlier step published as a JSON list of paths, of objects with a path, or of mail.search emails, whose saved attachments are uploaded."
+            },
+            "into": {
+              "type": "string",
+              "minLength": 1,
+              "description": "The file input, or the button or drop area that opens the file picker, in plain words. The model finds it once and later runs replay it. Leave it out when the page has only one file input."
+            },
+            "ai": {
+              "$ref": "#/definitions/browserAI",
+              "description": "How much the model decides for finding into, in place of with.ai."
+            },
+            "cache": {
+              "type": "boolean",
+              "description": "Set false to ask the model every run for into, the same as ai: every_run. Set ai or cache, not both."
+            }
+          },
+          "description": "Give local files to a file input of the page. The model sees the into text and the page, never the files."
         },
         "extract": {
           "type": "object",
@@ -7825,7 +8038,7 @@
           "description": "Maximum time for this operation, such as 30s. Defaults to 2m."
         }
       },
-      "description": "One browser operation. Set exactly one of goto, act, extract, expect, wait, screenshot, or ask."
+      "description": "One browser operation. Set exactly one of goto, act, upload, extract, expect, wait, screenshot, or ask."
     },
     "computerExtractActionConfig": {
       "type": "object",
@@ -7906,6 +8119,11 @@
           "minimum": 1,
           "default": 10000,
           "description": "Most rows an extract reads from a table bound to a grid, table, or list. Defaults to 10000."
+        },
+        "maximize": {
+          "type": "boolean",
+          "default": true,
+          "description": "Maximize the front window before each operation looks at the screen, so the app is operated at one size every run and recordings replay. A dialog, a window of fixed size, and a window already maximized are left as they are. Set false to keep windows at their size."
         },
         "llm": {
           "$ref": "#/definitions/standardLLMConfig",
@@ -8172,6 +8390,10 @@
                   "$ref": "#/definitions/computerInput",
                   "description": "How a replay of this act reaches the application, in place of with.input."
                 },
+                "maximize": {
+                  "type": "boolean",
+                  "description": "Whether to maximize the front window while this act runs, in place of with.maximize."
+                },
                 "recorded": {
                   "type": "object",
                   "additionalProperties": false,
@@ -8200,6 +8422,10 @@
               "type": "integer",
               "minimum": 1,
               "description": "Most rows this extract reads from a table, in place of with.max_rows."
+            },
+            "maximize": {
+              "type": "boolean",
+              "description": "Whether to maximize the front window before this extract reads the screen, in place of with.maximize."
             },
             "schema": { "$ref": "#/definitions/extractSchema" },
             "fields": {
@@ -8368,8 +8594,8 @@
           "description": "Column types to enforce, such as {amount: number, due: date}. A cell that cannot convert fails the step naming the cell."
         },
         "on_type_error": {
-          "enum": ["fail", "warn", "null", null],
-          "description": "What a cell that fails its type does: fail (default) the step, or warn and read the cell as null."
+          "enum": ["fail", "warn", "null", "keep", null],
+          "description": "What a cell that fails its type does: fail (default) the step, warn and read the cell as null, or keep the cell's value as read with a warning."
         },
         "where": {
           "type": "object",
@@ -8509,7 +8735,7 @@
         "output": {
           "type": "string",
           "minLength": 1,
-          "description": "xlsx.write_cells: workbook to write the result to, leaving path as it was. xlsx.convert: the csv, json, or jsonl file to write."
+          "description": "xlsx.write_cells, xlsx.update_rows, and xlsx.append: workbook to write the result to, leaving path as it was. xlsx.convert: the csv, json, or jsonl file to write."
         },
         "operation": {
           "type": "string",
@@ -8810,8 +9036,27 @@
         },
         "until": {
           "type": "string",
-          "format": "date-time",
-          "description": "RFC3339 timestamp for wait.until."
+          "description": "RFC3339 timestamp or HH:MM[:SS] clock time for wait.until."
+        },
+        "offset": {
+          "type": "string",
+          "description": "Duration added to with.until, such as 5m. Only valid for wait.until."
+        },
+        "timezone": {
+          "type": "string",
+          "description": "IANA timezone for HH:MM[:SS] with.until values. Ignored when with.until is RFC3339. Only valid for wait.until."
+        },
+        "if_past": {
+          "type": "string",
+          "anyOf": [
+            { "enum": ["continue", "fail", "window"] },
+            { "pattern": "\\$\\{[^}]+\\}|\\$[A-Za-z_][A-Za-z0-9_]*", "description": "Value reference resolved at runtime." }
+          ],
+          "description": "Behavior when with.until is already past: continue, fail, or window. Only valid for wait.until. Defaults to continue."
+        },
+        "window": {
+          "type": "string",
+          "description": "How long after with.until still counts as on time when if_past is window. Only valid for wait.until."
         },
         "path": {
           "type": "string",
@@ -8820,12 +9065,14 @@
         },
         "state": {
           "type": "string",
-          "enum": ["exists", "missing"],
+          "anyOf": [
+            { "enum": ["exists", "missing"] },
+            { "pattern": "\\$\\{[^}]+\\}|\\$[A-Za-z_][A-Za-z0-9_]*", "description": "Value reference resolved at runtime." }
+          ],
           "description": "File state to wait for. Defaults to exists."
         },
         "url": {
           "type": "string",
-          "format": "uri",
           "description": "Absolute URL for wait.http."
         },
         "method": {
@@ -8833,10 +9080,10 @@
           "description": "HTTP method for wait.http. Defaults to GET."
         },
         "status": {
-          "type": "integer",
+          "type": ["integer", "string"],
           "minimum": 100,
           "maximum": 599,
-          "description": "Expected HTTP status for wait.http. Defaults to 200."
+          "description": "Expected HTTP status for wait.http. Defaults to 200. A string must be an integer or hold a ${...} or $VAR reference that resolves to one between 100 and 599 when the step runs."
         },
         "headers": {
           "type": "object",

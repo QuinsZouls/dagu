@@ -553,7 +553,9 @@ function WebhookTab({ fileName }: WebhookTabProps) {
   // Token reveal after create/regenerate
   if (secretReveal) {
     const secretLabel =
-      secretReveal.kind === 'token' ? 'Webhook Token' : 'Webhook HMAC Secret';
+      secretReveal.kind === 'token'
+        ? 'Webhook Token'
+        : 'Webhook HMAC Secret';
     const secretWarning =
       secretReveal.kind === 'token'
         ? "Copy this token now. You won't be able to see it again!"
@@ -564,12 +566,12 @@ function WebhookTab({ fileName }: WebhookTabProps) {
         <CardHeader className="pb-2 px-4 pt-3">
           <div className="flex items-center gap-2">
             <Webhook className="h-4 w-4 text-muted-foreground" />
-            <CardTitle className="text-sm">{secretLabel}</CardTitle>
+            <CardTitle className="text-sm">{ts(secretLabel)}</CardTitle>
           </div>
         </CardHeader>
         <CardContent className="px-4 pb-3 pt-3 space-y-3">
           <div className="p-3 bg-warning/10 border border-warning/20 rounded-md">
-            <p className="text-sm text-foreground">{secretWarning}</p>
+            <p className="text-sm text-foreground">{ts(secretWarning)}</p>
           </div>
           <div className="flex items-center gap-2">
             <code className="flex-1 p-2 text-xs bg-muted rounded-md break-all font-mono">
@@ -1054,7 +1056,7 @@ function WebhookTab({ fileName }: WebhookTabProps) {
           <ul className="mt-2 text-xs text-muted-foreground space-y-1">
             <li>
               <I18nTemplate
-                text="{payload} is available as the {variable} environment variable."
+                text="{payload} is in the file named by {file}, and in the {variable} environment variable when it fits in one."
                 values={{
                   payload: (
                     <code className="bg-accent px-1 rounded-md border">
@@ -1064,6 +1066,11 @@ function WebhookTab({ fileName }: WebhookTabProps) {
                   variable: (
                     <code className="bg-accent px-1 rounded-md border">
                       WEBHOOK_PAYLOAD
+                    </code>
+                  ),
+                  file: (
+                    <code className="bg-accent px-1 rounded-md border">
+                      WEBHOOK_PAYLOAD_FILE
                     </code>
                   ),
                 }}

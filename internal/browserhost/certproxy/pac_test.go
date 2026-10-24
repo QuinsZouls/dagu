@@ -63,13 +63,10 @@ func findProxy(t *testing.T, evaluator *pacEvaluator, rawURL string) string {
 func TestComposePAC(t *testing.T) {
 	t.Parallel()
 
-	entries := []Entry{
-		{Hosts: []string{"portal.example.com", "*.corp.example"}},
-		{Hosts: []string{"[FE80::1]", "10.0.0.5"}},
-	}
+	hosts := []string{"portal.example.com", "*.corp.example", "[FE80::1]", "10.0.0.5"}
 	const proxy = "PROXY 127.0.0.1:4567"
 	system := `function FindProxyForURL(url, host) { return "PROXY system:8080"; }`
-	evaluator := newTestEvaluator(t, composePAC(testProxyPort, 0, entries, system))
+	evaluator := newTestEvaluator(t, composePAC(testProxyPort, 0, hosts, system))
 
 	for rawURL, want := range map[string]string{
 		"https://portal.example.com/":  proxy,
@@ -91,9 +88,9 @@ func TestComposePAC(t *testing.T) {
 func TestComposePACGuard(t *testing.T) {
 	t.Parallel()
 
-	entries := []Entry{{Hosts: []string{"portal.example.com"}}}
+	hosts := []string{"portal.example.com"}
 	system := `function FindProxyForURL(url, host) { return "PROXY system:8080; DIRECT"; }`
-	evaluator := newTestEvaluator(t, composePAC(testProxyPort, 4568, entries, system))
+	evaluator := newTestEvaluator(t, composePAC(testProxyPort, 4568, hosts, system))
 
 	for rawURL, want := range map[string]string{
 		"https://portal.example.com/": "PROXY 127.0.0.1:4567",
@@ -108,7 +105,7 @@ func TestComposePACGuard(t *testing.T) {
 func TestComposePACWrapsSystemScript(t *testing.T) {
 	t.Parallel()
 
-	entries := []Entry{{Hosts: []string{"portal.example.com"}}}
+	hosts := []string{"portal.example.com"}
 	const proxy = "PROXY 127.0.0.1:4567"
 	for name, tt := range map[string]struct {
 		system    string
@@ -142,7 +139,7 @@ func TestComposePACWrapsSystemScript(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			evaluator := newTestEvaluator(t, composePAC(testProxyPort, 0, entries, tt.system))
+			evaluator := newTestEvaluator(t, composePAC(testProxyPort, 0, hosts, tt.system))
 			assert.Equal(t, proxy, findProxy(t, evaluator, "https://portal.example.com/"))
 			assert.Equal(t, tt.wantOther, findProxy(t, evaluator, "https://other.example.com/"))
 		})
@@ -152,7 +149,7 @@ func TestComposePACWrapsSystemScript(t *testing.T) {
 func TestComposePACAnyHost(t *testing.T) {
 	t.Parallel()
 
-	evaluator := newTestEvaluator(t, composePAC(testProxyPort, 0, []Entry{{Hosts: []string{"*"}}}, ""))
+	evaluator := newTestEvaluator(t, composePAC(testProxyPort, 0, []string{"*"}, ""))
 	assert.Equal(t, "PROXY 127.0.0.1:4567", findProxy(t, evaluator, "https://anything.example/"))
 	assert.Equal(t, "DIRECT", findProxy(t, evaluator, "http://anything.example/"))
 }
@@ -336,14 +333,15 @@ func TestParsePACResult(t *testing.T) {
 		"PROXY a:8080; SOCKS b:1080; HTTPS c; SOCKS5 d:1081; DIRECT": {
 			routes: []route{
 				{kind: routeProxy, addr: "a:8080"},
+				{kind: routeSOCKS4, addr: "b:1080"},
 				{kind: routeHTTPS, addr: "c:443"},
 				{kind: routeSOCKS5, addr: "d:1081"},
 				{kind: routeDirect},
 			},
-			skipped: []string{"SOCKS b:1080"},
 		},
 		"proxy a ; http [::1]": {routes: []route{{kind: routeProxy, addr: "a:80"}, {kind: routeProxy, addr: "[::1]:80"}}},
-		"SOCKS4 x:1":           {skipped: []string{"SOCKS4 x:1"}},
+		"SOCKS4 x:1":           {routes: []route{{kind: routeSOCKS4, addr: "x:1"}}},
+		"QUIC x:1":             {skipped: []string{"QUIC x:1"}},
 		"PROXY":                {skipped: []string{"PROXY"}},
 		"SOCKS5 s":             {routes: []route{{kind: routeSOCKS5, addr: "s:1080"}}},
 	} {

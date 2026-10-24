@@ -62,6 +62,22 @@ var scanTokens = []string{
 	// could not have caught it. This token is also the one the post-sync docs
 	// ladder greps for (`dagu license|DAGU_LICENSE|License Required`).
 	"dagu license",
+	// Added by the fourth sync (2026-10-24). Upstream reintroduced the Dagu
+	// Cloud connector and the public-webhook relay under new symbols; the
+	// list above stayed green through a merge that would not compile (plan
+	// C4), so the vocabulary of that surface is pinned here. The package-path
+	// forms catch imports; "Dagu Console" catches the user-facing name a
+	// rebase would put back into copy, menus and docs; the dotted forms are
+	// the config keys (`cloud.remote_access`, `cloud.report`) and the cloud
+	// URL env var the connector needs.
+	"internal/cloudaccess",
+	"internal/cloudrelay",
+	"internal/publicwebhook",
+	"WithCloudAccess",
+	"Dagu Console",
+	"cloud.remote_access",
+	"cloud.report",
+	"DAGU_LICENSE_CLOUD_URL",
 }
 
 // scanExtensions is the file scope from ruling R5.
@@ -117,6 +133,9 @@ type guardException struct {
 //     inert env vars). Rewording it to dodge this scan would make the record
 //     less honest, so it is excepted here and declares itself honestly
 //     (R1a: "state this honestly").
+//  3. The fork's own de-licensing tests (the startup-banner test and the
+//     config-schema guard) — their comments name "Dagu Console" precisely to
+//     assert that it is absent, which is the same evidence category as (1).
 var guardExceptions = []guardException{
 	{
 		File:   "internal/cmn/config/loader_test.go",
@@ -142,6 +161,73 @@ var guardExceptions = []guardException{
 		File:   "FORK.md",
 		Token:  "dagu license",
 		Reason: "removal record names the removed CLI subcommand verbatim, and states the post-sync docs-ladder grep that must keep finding it (PLAN §407 / plan C5); for humans, not gating",
+	},
+	// Added by the fourth sync (2026-10-24). The new tokens match the fork's
+	// own de-licensing evidence — the removal record and the tests that assert
+	// the removed surface stays removed. None of them gates a feature.
+	{
+		File:   "FORK.md",
+		Token:  "DAGU_LICENSE_CLOUD_URL",
+		Reason: "removal record must list the now-inert cloud-connector env var verbatim alongside the other DAGU_LICENSE* keys (plan D1/§11.3); for humans, not gating",
+	},
+	{
+		File:   "internal/cmn/config/loader_test.go",
+		Token:  "DAGU_LICENSE_CLOUD_URL",
+		Reason: "same decision-D1 fixture as above: the legacy env map must name every DAGU_LICENSE* key it claims is ignored, including the cloud URL one reintroduced this window",
+	},
+	{
+		File:   "internal/cmn/config/loader_test.go",
+		Token:  "Dagu Console",
+		Reason: "comment in the decision-D1 fixture explaining that the `cloud:` block it parses is the legacy Dagu Console connector and is ignored; naming it is the point of the fixture",
+	},
+	{
+		File:   "internal/cmd/server_internal_test.go",
+		Token:  "Dagu Console",
+		Reason: "fork-written banner test whose comment asserts the startup banner mentions neither a license nor Dagu Console; the test is the guard for the reintroduction, not a reintroduction",
+	},
+	{
+		File:   "internal/cmn/schema/config_schema_test.go",
+		Token:  "Dagu Console",
+		Reason: "fork-written schema guard test comment naming the removed license/Dagu Console config surface it asserts is absent; same category as the banner test",
+	},
+	// FORK.md's "Re-introduced surface that was also removed" record names the
+	// packages, server options and product name it deleted, exactly like it
+	// names internal/license and the DAGU_LICENSE* env vars. A removal record
+	// that could not name the removed thing would be useless for a rebase.
+	{
+		File:   "FORK.md",
+		Token:  "Dagu Console",
+		Reason: "removal record names the removed product surface (plan §11.3 item 1); for humans, not gating",
+	},
+	{
+		File:   "FORK.md",
+		Token:  "internal/cloudaccess",
+		Reason: "removal record must name the deleted cloud-connector packages so a rebase recognises them (plan §11.3 item 1)",
+	},
+	{
+		File:   "FORK.md",
+		Token:  "internal/cloudrelay",
+		Reason: "removal record must name the deleted cloud-connector packages so a rebase recognises them (plan §11.3 item 1)",
+	},
+	{
+		File:   "FORK.md",
+		Token:  "cloudreport",
+		Reason: "removal record must name the deleted reporter package (also matched by the internal/cloudreport path) so a rebase recognises it",
+	},
+	{
+		File:   "FORK.md",
+		Token:  "internal/publicwebhook",
+		Reason: "removal record names the deleted public-webhook relay package together with the decision-D1 caveat that its data model stays inert",
+	},
+	{
+		File:   "FORK.md",
+		Token:  "WithCloudAccess",
+		Reason: "removal record names the deleted server options so a rebase recognises them (plan §11.3 item 1)",
+	},
+	{
+		File:   "FORK.md",
+		Token:  "WithCloudReport",
+		Reason: "removal record names the deleted server options so a rebase recognises them (plan §11.3 item 1)",
 	},
 }
 
@@ -313,12 +399,34 @@ func TestLicenseTokensAbsent(t *testing.T) {
 // TestConfigTypesHaveNoLicenseField (leg 2, reflection) pins ruling R3 and
 // decision D1's "legacy key is silently ignored" property: neither config
 // type may expose a License field for a rebase to populate.
+//
+// Extended by the fourth sync (2026-10-24): the same merge reintroduced the
+// Dagu Cloud connector as a `cloud:` block whose leaf types are
+// RemoteAccessLevel/ReportLevel, so the leg now rejects those field names and
+// type names too — a rebase that renames the top-level key but keeps the
+// removed enum types still fails here.
 func TestConfigTypesHaveNoLicenseField(t *testing.T) {
+	// bannedFieldNames are mapstructure/json keys a rebase must not populate.
+	bannedFieldNames := []string{"License", "Cloud"}
+	// bannedTypeNames are the structs/enums that only ever existed inside the
+	// removed license and cloud blocks.
+	bannedTypeNames := []string{"LicenseConfig", "CloudConfig", "RemoteAccessLevel", "ReportLevel"}
 	for _, sample := range []any{config.Config{}, config.Definition{}} {
 		typ := reflect.TypeOf(sample)
-		if f, ok := typ.FieldByName("License"); ok {
-			t.Errorf("%s must not have a License field (ruling R3 / decision D1); found field %q of type %s",
-				typ.String(), f.Name, f.Type)
+		for _, name := range bannedFieldNames {
+			if f, ok := typ.FieldByName(name); ok {
+				t.Errorf("%s must not have a %s field (ruling R3 / decision D1); found field %q of type %s",
+					typ.String(), name, f.Name, f.Type)
+			}
+		}
+		for f := range typ.Fields() {
+			tname := strings.TrimPrefix(f.Type.Name(), "*")
+			for _, banned := range bannedTypeNames {
+				if tname == banned {
+					t.Errorf("%s.%s must not have type %s (removed license/cloud surface); found field %q of type %s",
+						typ.String(), f.Name, banned, f.Name, f.Type)
+				}
+			}
 		}
 	}
 }
@@ -327,6 +435,12 @@ func TestConfigTypesHaveNoLicenseField(t *testing.T) {
 // compiled into the binary and fails if a stale codegen round reintroduced
 // a /license/ path, a License-named operation or a License-named schema.
 // The non-empty sanity check keeps this leg from passing vacuously.
+//
+// Extended by the fourth sync (2026-10-24) with the public-webhook relay: the
+// 4 spec paths (/dags/{fileName}/webhook/public and its /regenerate, /sender
+// and /missed siblings) and the 6 WebhookPublic-named operations/schemas they
+// hang off are part of the removed paid surface, so they are asserted absent
+// exactly like the license paths.
 func TestEmbeddedSpecHasNoLicenseSurface(t *testing.T) {
 	spec, err := api.GetSpec()
 	if err != nil {
@@ -336,16 +450,34 @@ func TestEmbeddedSpecHasNoLicenseSurface(t *testing.T) {
 		t.Fatalf("embedded OpenAPI spec has no paths — this leg cannot be trusted")
 	}
 
+	// bannedPathFragments are path prefixes/substrings of the removed surface.
+	bannedPathFragments := []string{"/license/", "/webhook/public"}
+	// bannedNameFragments are substrings of operationId / schema names that
+	// only exist in the removed surface.
+	bannedNameFragments := []string{"License", "WebhookPublic", "PublicWebhook"}
+
+	matchesBanned := func(s string, frags []string) string {
+		for _, f := range frags {
+			if strings.Contains(s, f) {
+				return f
+			}
+		}
+		return ""
+	}
+
 	var problems []string
 	for _, p := range spec.Paths.Keys() {
-		if strings.HasPrefix(p, "/license/") {
-			problems = append(problems, "path "+p)
+		if frag := matchesBanned(p, bannedPathFragments); frag != "" {
+			problems = append(problems, "path "+p+" (matches "+frag+")")
 		}
 		if pi := spec.Paths.Value(p); pi != nil {
 			for method, op := range pi.Operations() {
-				if op != nil && strings.Contains(op.OperationID, "License") {
+				if op == nil {
+					continue
+				}
+				if frag := matchesBanned(op.OperationID, bannedNameFragments); frag != "" {
 					problems = append(problems,
-						fmt.Sprintf("operation %s %s (operationId %q)", strings.ToUpper(method), p, op.OperationID))
+						fmt.Sprintf("operation %s %s (operationId %q matches %s)", strings.ToUpper(method), p, op.OperationID, frag))
 				}
 			}
 		}
@@ -357,8 +489,8 @@ func TestEmbeddedSpecHasNoLicenseSurface(t *testing.T) {
 		}
 		sort.Strings(schemas)
 		for _, name := range schemas {
-			if strings.Contains(name, "License") {
-				problems = append(problems, "schema "+name)
+			if frag := matchesBanned(name, bannedNameFragments); frag != "" {
+				problems = append(problems, "schema "+name+" (matches "+frag+")")
 			}
 		}
 	}

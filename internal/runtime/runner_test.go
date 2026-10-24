@@ -1544,6 +1544,24 @@ func TestRunner(t *testing.T) {
 		assert.Contains(t, string(content), "downstream")
 	})
 
+	t.Run("RedirectToDevNull", func(t *testing.T) {
+		if windowsShellTest() {
+			t.Skip("uses /dev/null")
+		}
+		r := setupRunner(t)
+
+		plan := r.newPlan(t,
+			newStep("quiet",
+				withCommand("echo discarded"),
+				withStdout("/dev/null"),
+				withStderr("/dev/null"),
+			),
+		)
+
+		result := plan.assertRun(t, ir.Succeeded)
+		result.assertNodeStatus(t, "quiet", ir.NodeSucceeded)
+	})
+
 	t.Run("StdinPipesStepStdoutFileToProcess", func(t *testing.T) {
 		if windowsShellTest() {
 			t.Skip("uses cat to read stdin")
@@ -2247,6 +2265,48 @@ func TestRunner_DryRunStepChecks(t *testing.T) {
 		result.assertNodeStatus(t, "2", ir.NodeSucceeded)
 		result.assertNodeStatus(t, "3", ir.NodeSucceeded)
 		result.assertNodeStatus(t, "onSuccess", ir.NodeSucceeded)
+	})
+
+	// The following subtests use a missing shell rather than a missing
+	// command: command names are not checked under the Windows default
+	// shell, while a missing shell is reported on every platform.
+	missingShell := withShell(missing + "-shell")
+
+	// A repeating step reports its problems once, not on every pass.
+	t.Run("RepeatingStepCheckedOnce", func(t *testing.T) {
+		r := setupRunner(t, func(cfg *runtime.Config) {
+			cfg.Dry = true
+		})
+		step := newStep("1", withCommand("true"), missingShell, withRepeatPolicy(true, 0))
+		step.RepeatPolicy.Limit = 3
+
+		plan := r.newPlan(t, step)
+
+		result := plan.assertRun(t, ir.Succeeded)
+		require.Equal(t, []runtime.DryRunCheck{{
+			Step:    "1",
+			Field:   "shell",
+			Message: fmt.Sprintf("shell %q not found on this host", missing+"-shell"),
+		}}, result.runner.DryRunChecks(result.Plan))
+	})
+
+	t.Run("ChecksFollowRunOrder", func(t *testing.T) {
+		r := setupRunner(t,
+			func(cfg *runtime.Config) {
+				cfg.Dry = true
+			},
+			withOnInit(newStep("onInit", withCommand("true"), missingShell)),
+			withOnExit(newStep("onExit", withCommand("true"), missingShell)),
+		)
+
+		plan := r.newPlan(t, newStep("1", withCommand("true"), missingShell))
+
+		result := plan.assertRun(t, ir.Succeeded)
+		var steps []string
+		for _, check := range result.runner.DryRunChecks(result.Plan) {
+			steps = append(steps, check.Step)
+		}
+		require.Equal(t, []string{"onInit", "1", "onExit"}, steps)
 	})
 
 	t.Run("HandlerEnvErrorFailsHandler", func(t *testing.T) {

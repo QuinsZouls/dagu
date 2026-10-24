@@ -67,11 +67,22 @@ process runs in, on macOS or Windows. On other systems the step fails with
 `desktop automation is supported on macOS and Windows only`.
 
 The process must run in a logged-in user session: on Windows not as a service
-in session 0, and with the screen unlocked; on macOS with Screen Recording and
-Accessibility granted to the application that starts Dagu, or to the `dagu`
-binary itself. Otherwise the step fails before any action, naming the missing
-condition. A screen that locks, or another user's session taking the display,
-while a step runs fails the operation that next reads the screen.
+in session 0, with the screen unlocked, and, in a Remote Desktop or child
+session, with that session connected so its display draws; on macOS with
+Screen Recording and Accessibility granted to the application that starts
+Dagu, or to the `dagu` binary itself. Otherwise the step fails before any
+action, naming the missing condition. A screen that locks, another user's
+session taking the display, or a Remote Desktop session whose client
+disconnects while a step runs fails the operation that next reads the screen.
+
+A step that starts while only a person can make the desktop usable, because
+the screen is locked, nobody is logged in, or another user's session has
+the display, waits before it takes the desktop instead of failing, as when
+a run caught up after a laptop wakes starts on the lock screen. It checks
+every two seconds, logs that it is waiting in an event named `screen`, and
+marks the end of the wait with a `running` lifecycle event. The step's
+timeout bounds the wait; a step without one fails after 24 hours, naming
+the condition. Any other missing condition fails the step at once.
 
 `dagu computer check` reports the same conditions for the current session,
 prints the display size, and exits nonzero when the desktop cannot be
@@ -80,8 +91,9 @@ Accessibility prompts for the permissions that are missing. With
 `--format json` it prints one object with `os`, `width`, `height`, `ready`, and
 `problems`, each problem with a `message` and one of these `code`s:
 `unsupported`, `load_failed`, `no_session`, `other_session`, `no_display`,
-`screen_locked`, `screen_recording`, `accessibility`, or `service_session`.
-`width` and `height` are 0 when the display size is unknown.
+`screen_locked`, `screen_recording`, `accessibility`, `service_session`, or
+`session_disconnected`. `width` and `height` are 0 when the display size is
+unknown.
 
 Computer DAGs are routed to such hosts with a DAG-level `worker_selector`.
 
@@ -119,7 +131,8 @@ and earlier `ask` answers, which validation checks as it does for an
 `act`; a selector's `id` and `app` are identifiers and stay as written. An
 exact check never reaches the model, so the secret check does not apply to
 it, and its values are masked in the timeline as typed values are. Exact
-checks need 64-bit Windows; elsewhere the step fails at the first one.
+checks need macOS or 64-bit Windows; elsewhere the step fails at the first
+one.
 
 ### Model
 
@@ -172,8 +185,29 @@ The act fails when:
 
 A step never operates the application that runs it: an action aimed at one
 of its windows, or keys and typing while one has the focus, fails with a
-result naming the window, and the model is told. On Windows those are the
-windows of the Dagu process and the processes that started it.
+result naming the window, and the model is told. Those are the windows of
+the Dagu process and the processes that started it, and on any system the
+windows of the applications named, by executable name and separated by
+commas, in the `DAGU_DESKTOP_PROTECTED_APPS` environment variable. The
+variable protects an application a person starts automation from when a
+service manager, rather than that application, starts Dagu, as on macOS.
+
+### Window size
+
+Unless `with.maximize` is `false`, a step maximizes the window in front
+before an operation looks at the screen: before an `act` and each model turn
+of it, each replayed turn and while a pixel turn waits for its screen, and
+before an `extract`, an `expect`, a `when`, and a `screenshot`. An `act` or
+an `extract` may set its own `maximize`. The application is then operated at
+one size every run, so recordings replay, and the model reads larger text.
+On Windows the window is maximized as its maximize button would; on macOS it
+fills the main display between the menu bar and the Dock, without entering
+full screen, which would move it to a Space of its own. A window on another
+display moves to the main display, the only one captured. A dialog, a sheet,
+a panel, a window of fixed size, a window already maximized, and a window of
+a protected application are left as they are. Each window is maximized at
+most once per step attempt, so a window a person or its application resizes
+afterwards keeps its size. The step log names each window it maximized.
 
 The step log lists each action; the timeline records one event per operation.
 
@@ -185,11 +219,12 @@ pointer or keyboard for `with.idle` (default `5s`), and logs that it is
 waiting in an event named `person`. Input the step itself sent does not count, including input sent by
 the step that held the desktop before it. When a person uses the desktop
 after the screenshot the model answered, the step waits for the idle period
-again. If the screen then still looks like the one the model saw, overall
-and where each action lands, and the keyboard focus is still on the window
-it was on, the actions run; otherwise they are not run, and the new
-screenshot is sent with a note saying why. Where the system does not report
-the focus, a turn that types or presses keys is not run either. The end of
+again. If the window the actions land on still looks as the model saw it,
+overall and where each action lands, and the keyboard focus is still on the
+window it was on, the actions run; otherwise they are not run, and the new
+screenshot is sent with a note saying why. A change elsewhere on the screen
+does not stop the actions. Where the system does not report the focus, the
+screen check alone guards a turn that types or presses keys. The end of
 a wait is a lifecycle event of its own, `running`, so a view knows the step
 is at work again. Skipped actions do
 not count toward `max_actions`. The waiting does not count toward the
@@ -296,15 +331,24 @@ turn replays by its elements when every pointer action of the turn has one
 and the application in front is the recorded one: each element is found again,
 with the recorded path breaking a tie between equal matches, and the action
 runs where it is now, typing into it after focusing it. Otherwise the turn
-replays by its pixels, which need the recorded display size and each
-screen, and the area around each pointer action, to look as recorded. A
+replays by its pixels within the application window it was recorded on: the
+window its first pointer action landed on, or the window with the keyboard
+focus for a turn that only types or presses keys, or the front window of
+that window's application when the action landed on a menu. The replay
+finds the application's front window of the recorded size, needs that
+window, and the area around each pointer action inside it, to look as
+recorded, and acts at the recorded positions relative to the window's
+corner. A window that moved and a change elsewhere on the screen do not
+stop it; a window of another size does. A turn recorded where the system
+named no window compares the whole display, which then needs the recorded
+display size. A
 replayed action waits for its element, and a pixel turn for its screen,
 looking again every quarter second until `find_within` passes: 10 seconds
 unless `with.find_within` or `act.find_within` says otherwise, 0 to look
 once. The wait counts toward the operation timeout. After the last turn, a
 replay whose turns all ran by elements needs its landmarks in front, when
-the recording has some; any other replay needs the screen to look as
-recorded.
+the recording has some; any other replay needs the window the act ended on,
+or the whole display where the system named none, to look as recorded.
 
 `with.input`, or `act.input` for one act, says how a replayed action
 reaches the application. `screen`, the default, sends the pointer and keys
@@ -415,11 +459,10 @@ device of a system with no first-time learning, an act takes `recorded` and
 an extract takes `fields`, written into the step and keyed by system
 (`windows` or `macos`). A device whose system matches runs them ahead of its
 own recording; a block for another system is ignored. The system is the
-host's: Windows runs the `windows` block, macOS the `macos` block. A `macos`
-pin is accepted now but runs only once the macOS element reader lands (phase
-8); until then a Mac host reads no elements, so a `macos` pin misses rather
-than failing, and `on_miss` hands the act to the model while `never` reports
-the miss. A Windows host that cannot open UI Automation behaves the same.
+host's: Windows runs the `windows` block, macOS the `macos` block. A host
+that cannot read elements, such as a Windows host that cannot open UI
+Automation, misses a pin rather than failing, and `on_miss` hands the act to
+the model while `never` reports the miss.
 
 `recorded` is a list of steps, each exactly one of: `click`, `double_click`,
 `right_click` (a selector); `type` (`{into, text}`, where `text` keeps its
@@ -549,12 +592,29 @@ Elements are read on 64-bit Windows through UI Automation, so Win32,
 WinForms, WPF, UWP, Office, and Chromium windows expose them; a Chromium
 window builds its tree when first asked. A window of a process run as
 administrator, or one that draws its own controls, gives `no_elements`.
-Other systems give `unsupported`. Direct input uses the control patterns
-the same elements offer: Invoke, Toggle, SelectionItem, ExpandCollapse, and
-Value, with ScrollItem to bring an item into view first. A pattern call
-runs on a thread of its own, so an application that opens a dialog inside
-the call holds only that call, which comes back as a miss after five
-seconds while the elements stay readable.
+Direct input uses the control patterns the same elements offer: Invoke,
+Toggle, SelectionItem, ExpandCollapse, and Value, with ScrollItem to bring
+an item into view first. A pattern call runs on a thread of its own, so an
+application that opens a dialog inside the call holds only that call, which
+comes back as a miss after five seconds while the elements stay readable.
+
+On macOS elements are read through Accessibility, with the Accessibility
+permission a step already needs, so AppKit, SwiftUI, Catalyst, and Chromium
+and Electron windows expose them. The step turns on a Chromium or Electron
+application's tree, which it builds a moment after a client asks, through
+its `AXManualAccessibility` attribute. Roles map from Accessibility roles:
+`AXButton` is a `button`, `AXTextField` and `AXTextArea` a `text_field`,
+`AXStaticText` a `text` named by what it shows, `AXCheckBox` a `checkbox`,
+`AXRadioButton` a `radio`, or a `tab` in a tab group, `AXPopUpButton` and
+`AXComboBox` a `combo_box`, `AXRow` a `list_item`, `AXCell` a `cell`,
+`AXTable`, `AXOutline`, and `AXList` a `list`, and `AXGroup` a `group`,
+named by the element that titles it when it has no title of its own. An
+element's id is its accessibility identifier, or a web page's element id.
+Direct input presses an element, sets its selected state, shows its menu,
+or sets its value. Every request to an application is bounded by a two
+second timeout, so an application that opens a dialog inside a press holds
+only that call, which comes back as a miss while the elements stay
+readable. Other systems give `unsupported`.
 
 ## Errors
 
