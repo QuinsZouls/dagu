@@ -51,6 +51,21 @@ type DAGRunStatusQuery struct {
 	Cursor          string
 	Labels          []string
 	WorkspaceFilter *workspace.WorkspaceFilter
+	// FullStatus returns each status whole, with its nodes, where a run
+	// index would serve a summary.
+	FullStatus bool
+	// SkipStatusCache keeps the statuses that the query reads out of the
+	// shared status cache.
+	SkipStatusCache bool
+	// ExcludeDAGNames drops the runs of these DAGs. A cursor records only
+	// whether it is set, so a page stays valid when the names change.
+	ExcludeDAGNames []string
+	// ExcludeBackfill drops backfill runs.
+	ExcludeBackfill bool
+	// OnlyBackfill keeps only backfill runs.
+	OnlyBackfill bool
+	// BackfillID keeps only the runs of this backfill.
+	BackfillID string
 }
 
 // DAGRunStatusPage is one forward-only page of DAG-run statuses.
@@ -68,6 +83,10 @@ type DAGRunCreateAttemptRequest struct {
 	DAGRunID   string
 	AttemptID  string
 	Retry      bool
+
+	// UniqueAttemptID refuses an AttemptID that an attempt of the run already
+	// holds, with dagrun.ErrAttemptIDExists.
+	UniqueAttemptID bool
 }
 
 // DAGRunLatestAttemptQuery selects the newest visible attempt for a DAG.
@@ -81,6 +100,8 @@ type DAGRunLatestStatusesQuery struct {
 	NotBefore       TimeInUTC
 	Labels          []string
 	WorkspaceFilter *workspace.WorkspaceFilter
+	// ExcludeDAGNames drops the runs of these DAGs.
+	ExcludeDAGNames []string
 }
 
 // DAGRunCompareAndSwapStatusRequest describes an atomic latest-attempt status update.
@@ -105,6 +126,9 @@ type DAGRunRetentionRequest struct {
 type DAGRunRemoveRequest struct {
 	DAGRun       ir.DAGRunRef
 	RejectActive bool
+	// ExpectedAttemptID, when set, refuses the removal with ErrDAGRunActive
+	// unless it names the newest attempt of the run.
+	ExpectedAttemptID string
 }
 
 // ArtifactPruneRequest describes a sweep for orphaned artifact directories.
@@ -121,6 +145,9 @@ type ArtifactPruneRequest struct {
 	OlderThan TimeInUTC
 	// DryRun reports what would be removed without removing it.
 	DryRun bool
+	// SharedStores are other stores whose runs write to the same artifact
+	// root. Their runs keep their entries, as the runs of the store do.
+	SharedStores []DAGRunStore
 }
 
 // ArtifactPruneResult reports the paths a sweep removed, or would remove in a
@@ -138,6 +165,20 @@ type DAGRunRepositoryOptions struct {
 	Location          *time.Location
 	Now               func() time.Time
 	RemovalEnqueuer   DAGRunRemovalEnqueuer
+	// EphemeralStore holds ephemeral runs apart from the history. Without it
+	// the repository cannot create an ephemeral run.
+	EphemeralStore DAGRunStore
+	// SlotIndex records the runs of each schedule slot. Without it no slot
+	// is recorded.
+	SlotIndex SlotIndex
+	// CalendarsDir holds the business calendars the schedules of a run's
+	// slot may name.
+	CalendarsDir string
+	// OnRetry learns that a retry is about to make an ended top-level run
+	// active again, with the status the run is about to get: before a retry
+	// queues the run, and before the first status write of a retry attempt.
+	// An error fails the retry.
+	OnRetry func(ctx context.Context, status *ir.DAGRunStatus) error
 }
 
 // DAGRunRemovalEnqueuer durably records resources before their DAG-run history is removed.
@@ -153,6 +194,12 @@ type DAGRunCreateAttemptOptions struct {
 	Retry bool
 	// AttemptID uses a caller-assigned attempt identifier when non-empty.
 	AttemptID string
+	// UniqueAttemptID refuses an AttemptID that an attempt of the run already
+	// holds, with dagrun.ErrAttemptIDExists.
+	UniqueAttemptID bool
+	// Ephemeral creates the run in the ephemeral store, where no listing,
+	// retention pass or event reaches it. It applies only to a new root run.
+	Ephemeral bool
 }
 
 // DAGRunLatestAttemptOptions configures a latest-attempt lookup.
@@ -173,10 +220,24 @@ type DAGRunListOptions struct {
 	Cursor          string
 	Labels          []string
 	WorkspaceFilter *workspace.WorkspaceFilter
+	// ExcludeDAGNames drops the runs of these DAGs. A cursor records only
+	// whether it is set, so a page stays valid when the names change.
+	ExcludeDAGNames []string
 	// AllHistory disables the implicit recent-time window when no range is set.
 	AllHistory bool
 	// Unbounded disables the repository's result limit.
 	Unbounded bool
+	// FullStatus returns each status whole, with its nodes.
+	FullStatus bool
+	// SkipStatusCache keeps the statuses that the query reads out of the
+	// shared status cache, for a caller that keeps what it needs itself.
+	SkipStatusCache bool
+	// ExcludeBackfill drops backfill runs.
+	ExcludeBackfill bool
+	// OnlyBackfill keeps only backfill runs.
+	OnlyBackfill bool
+	// BackfillID keeps only the runs of this backfill.
+	BackfillID string
 }
 
 // DAGRunCompareAndSwapOptions configures an atomic latest-attempt status update.
@@ -194,12 +255,19 @@ type DAGRunRetentionOptions struct {
 	RetentionRuns *int
 	// OlderThan takes precedence over retention days when RetentionRuns is unset.
 	OlderThan *time.Time
+	// DropSlots makes the removed runs stop counting for their schedule
+	// slots, as for an operator's delete. Otherwise each slot keeps the
+	// final status of its removed run.
+	DropSlots bool
 }
 
 // DAGRunRemoveOptions configures DAG-run removal.
 type DAGRunRemoveOptions struct {
 	// RejectActive refuses to remove an active DAG run.
 	RejectActive bool
+	// ExpectedAttemptID refuses to remove a DAG run whose newest attempt is
+	// another one, such as a retry that is starting.
+	ExpectedAttemptID string
 }
 
 // TimeInUTC wraps a time normalized to UTC.

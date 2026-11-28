@@ -19,7 +19,9 @@ import (
 
 	"github.com/dagucloud/dagu/v2/internal/cmn/artifactpath"
 	"github.com/dagucloud/dagu/v2/internal/cmn/config"
+	"github.com/dagucloud/dagu/v2/internal/cmn/runenv"
 	"github.com/dagucloud/dagu/v2/internal/dagrun"
+	"github.com/dagucloud/dagu/v2/internal/inventory"
 	"github.com/dagucloud/dagu/v2/internal/ir"
 	"github.com/dagucloud/dagu/v2/internal/launcher"
 	"github.com/dagucloud/dagu/v2/internal/persis"
@@ -385,6 +387,8 @@ func (f *testFixture) startSchedulerWithOptions(
 		DispatchTaskStore:    f.coord.DispatchTaskStore,
 		WorkerHeartbeatStore: f.coord.WorkerHeartbeatStore,
 		WorkerStaleAfter:     f.coord.StaleHeartbeatThreshold,
+		LeaseStaleAfter:      f.coord.StaleLeaseThreshold,
+		Nodes:                f.projectNodes(),
 	})
 	require.NoError(f.t, err)
 	if clock != nil {
@@ -447,6 +451,18 @@ func (f *testFixture) startSchedulerWithOptions(
 		}
 	}
 	require.NoError(f.t, startErr)
+}
+
+// projectNodes returns the nodes of the installation: those of its
+// inventories and its worker nodes.
+func (f *testFixture) projectNodes() inventory.ProjectNodes {
+	f.t.Helper()
+	inventories, err := persiststore.NewInventoryStore(f.coord.Backend.Collection(persis.CollectionInventories),
+		f.coord.Backend.Lock(persis.CollectionInventories), nil)
+	require.NoError(f.t, err)
+	workers, err := persiststore.NewWorkerNodeStore(f.coord.Backend.Collection(persis.CollectionWorkerNodes), f.coord.WorkerHeartbeatStore)
+	require.NoError(f.t, err)
+	return inventory.NewProjectNodes(inventories, workers)
 }
 
 func (f *testFixture) enqueue() error {
@@ -546,6 +562,8 @@ func (f *testFixture) enqueueCatchup(scheduleTime time.Time) (string, error) {
 		runID,
 		ir.TriggerTypeCatchUp,
 		scheduleTime,
+		ir.ScheduleWindow{},
+		"",
 		"",
 	)
 	if err != nil {
@@ -564,14 +582,24 @@ func (f *testFixture) startWithLabels(labels string) error {
 	f.t.Helper()
 	subCmdBuilder := launcher.NewSubCmdBuilder(f.coord.Config)
 	startSpec := subCmdBuilder.Start(f.dagWrapper.DAG, launcher.StartOptions{Quiet: true, Labels: labels})
-	return launcher.Start(f.coord.Context, startSpec)
+	return launcher.Start(f.coord.Context, asUser(startSpec))
 }
 
 func (f *testFixture) retry(dagRunID string) error {
 	f.t.Helper()
 	subCmdBuilder := launcher.NewSubCmdBuilder(f.coord.Config)
 	retrySpec := subCmdBuilder.Retry(f.dagWrapper.DAG, launcher.RetryOptions{DAGRunID: dagRunID})
-	return launcher.Start(f.coord.Context, retrySpec)
+	return launcher.Start(f.coord.Context, asUser(retrySpec))
+}
+
+// asUser returns spec as a user runs the command: without the placement
+// marker that the launcher adds for a run its caller already placed, so the
+// command places the run itself.
+func asUser(spec launcher.CmdSpec) launcher.CmdSpec {
+	spec.Env = slices.DeleteFunc(slices.Clone(spec.Env), func(entry string) bool {
+		return strings.HasPrefix(entry, runenv.EnvKeyRunPlaced+"=")
+	})
+	return spec
 }
 
 func (f *testFixture) waitForQueued() {
@@ -668,7 +696,7 @@ func (f *testFixture) latestStatus() (ir.DAGRunStatus, error) {
 }
 
 func (f *testFixture) latestStoredStatus() (ir.DAGRunStatus, error) {
-	repository := file.NewDAGRunRepository(f.coord.Config)
+	repository := f.coord.DAGRunRepository
 
 	attempt, err := repository.LatestAttempt(f.coord.Context, f.dagWrapper.Name, persis.DAGRunLatestAttemptOptions{})
 	if err != nil {

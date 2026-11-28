@@ -26,6 +26,10 @@ const (
 	// EnvKeyDAGRunStepStderrFile holds the path to the stderr log file for the current step.
 	EnvKeyDAGRunStepStderrFile = "DAG_RUN_STEP_STDERR_FILE"
 
+	// EnvKeyDAGRunStepRepeatIndex holds the zero-based repetition index of the
+	// current execution of a repeating step.
+	EnvKeyDAGRunStepRepeatIndex = "DAG_RUN_STEP_REPEAT_INDEX"
+
 	// EnvKeyDAGUOutputFile holds the file path used for declared step outputs.
 	EnvKeyDAGUOutputFile = "DAGU_OUTPUT_FILE"
 
@@ -72,11 +76,21 @@ const (
 	// an already-queued run from the scheduler/worker queue dispatch path.
 	EnvKeyQueueDispatchRetry = "DAGU_QUEUE_DISPATCH_RETRY"
 
+	// EnvKeyRunPlaced marks a start or retry that a Dagu process launched for
+	// a run it placed on its own host. The launched command removes it from
+	// its environment as it starts, so the run's steps do not inherit it.
+	EnvKeyRunPlaced = "DAGU_RUN_PLACED"
+
 	// EnvKeyDAGDefinitionID carries the stable persistence identity into subprocesses.
 	EnvKeyDAGDefinitionID = "DAGU_DAG_DEFINITION_ID"
 
 	// EnvKeyParallelItem carries parallel child-run identity into subprocesses.
 	EnvKeyParallelItem = "DAGU_PARALLEL_ITEM"
+
+	// EnvKeyProject names the project a dagu command addresses when it has
+	// no --project flag. Dagu sets it for each step of a run on the server
+	// while projects are on.
+	EnvKeyProject = "DAGU_PROJECT"
 )
 
 // EnvKeyPWD holds the resolved working directory of the executing step.
@@ -100,6 +114,7 @@ var reservedRunEnvNames = []string{
 	EnvKeyDAGRunStepName,
 	EnvKeyDAGRunStepStdoutFile,
 	EnvKeyDAGRunStepStderrFile,
+	EnvKeyDAGRunStepRepeatIndex,
 	EnvKeyDAGRunStatus,
 	EnvKeyDAGWikiDir,
 	EnvKeyDAGDocsDir,

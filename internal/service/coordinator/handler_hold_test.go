@@ -18,6 +18,8 @@ import (
 	"github.com/dagucloud/dagu/v2/internal/dispatch"
 	"github.com/dagucloud/dagu/v2/internal/ir"
 	"github.com/dagucloud/dagu/v2/internal/proto/convert"
+	// The mcp.call steps of the definitions above declare connections.
+	_ "github.com/dagucloud/dagu/v2/internal/runtime/builtin/mcp"
 )
 
 // holdWait outlasts any test, so a held task stays claimable until a test
@@ -29,10 +31,12 @@ const holdWait = time.Minute
 // worker, so a task whose selector that worker does not carry has nowhere to
 // go until another worker registers.
 type holdFixture struct {
+	baseDir    string
 	h          *Handler
 	runs       *mockDAGRunStore
 	heartbeats dispatch.WorkerHeartbeatStore
 	dispatches dispatch.DispatchTaskStore
+	leases     dispatch.DAGRunLeaseStore
 }
 
 func newHoldFixture(t *testing.T, wait time.Duration) *holdFixture {
@@ -40,15 +44,17 @@ func newHoldFixture(t *testing.T, wait time.Duration) *holdFixture {
 	registerCommandExecutorCapsForCoordinatorTest()
 	baseDir := t.TempDir()
 	f := &holdFixture{
+		baseDir:    baseDir,
 		runs:       newMockDAGRunStore(),
 		heartbeats: newTestWorkerHeartbeatStore(baseDir),
 		dispatches: newTestDispatchTaskStore(baseDir),
+		leases:     newTestDAGRunLeaseStore(baseDir),
 	}
 	f.heartbeat(t, "worker-gpu", map[string]string{"type": "gpu"})
 	f.h = NewHandler(HandlerConfig{
 		DAGRunRepository:     f.runs.repository,
 		DispatchTaskStore:    f.dispatches,
-		DAGRunLeaseStore:     newTestDAGRunLeaseStore(baseDir),
+		DAGRunLeaseStore:     f.leases,
 		WorkerHeartbeatStore: f.heartbeats,
 		WorkerWaitTimeout:    wait,
 	})
@@ -305,6 +311,89 @@ func TestDispatchHoldDisabledRefuses(t *testing.T) {
 	assert.Nil(t, f.runs.attempts["run-refused"], "nothing is created when refused")
 }
 
+// A DAG that declares connections goes only to a worker that asks for
+// connection tokens. A matching worker without them neither takes it nor
+// counts as one that could, so the run waits for an upgraded worker.
+func TestDispatchConnectionTaskWaitsForTokenWorker(t *testing.T) {
+	f := newHoldFixture(t, time.Hour)
+	ctx := t.Context()
+	gpu := map[string]string{"type": "gpu"}
+	connectionTask := func() *coordinatorv1.Task {
+		task := cpuTask("run-connection")
+		task.WorkerSelector = gpu
+		task.Definition = "steps:\n  - name: read\n    action: mcp.call\n    with: {connection: work, tool: search}\n"
+		return task
+	}
+
+	_, err := f.h.Dispatch(ctx, &coordinatorv1.DispatchRequest{Task: connectionTask()})
+	require.NoError(t, err)
+	held := f.status(t, "run-connection")
+	assert.Equal(t, ir.Queued, held.Status)
+	workerReady, ok := conditionOf(held.Conditions, ir.DAGRunConditionWorkerReady)
+	require.True(t, ok)
+	assert.Equal(t, ir.NoConnectionWorkerReadyMessage, workerReady.Message)
+	f.pollNone(t, "worker-gpu", gpu)
+
+	polled, err := f.h.Poll(ctx, &coordinatorv1.PollRequest{
+		WorkerId: "worker-new", PollerId: "p1", Labels: gpu, ConnectionTokens: true,
+	})
+	require.NoError(t, err)
+	require.NotNil(t, polled.Task)
+	assert.Equal(t, "run-connection", polled.Task.DagRunId)
+
+	refused := newHoldFixture(t, 0)
+	_, err = refused.h.Dispatch(ctx, &coordinatorv1.DispatchRequest{Task: connectionTask()})
+	assert.Equal(t, codes.FailedPrecondition, status.Code(err))
+	assert.ErrorContains(t, err, "the DAG declares connections, which no matching worker supports; upgrade the matching workers")
+
+	bound := connectionTask()
+	bound.WorkerSelector = nil
+	bound.TargetWorkerId, bound.BoundNode = "worker-gpu", "worker-gpu"
+	_, err = f.h.Dispatch(ctx, &coordinatorv1.DispatchRequest{Task: bound})
+	assert.Equal(t, codes.FailedPrecondition, status.Code(err))
+	assert.ErrorContains(t, err, `worker node "worker-gpu": no workers match the required selector: the DAG declares connections`)
+}
+
+// The declaration load runs no eval: this one fails when it runs, which
+// would fail the load and hide the connection.
+func TestDeclaresConnectionsRunsNoEval(t *testing.T) {
+	task := &coordinatorv1.Task{
+		Target:     "mail",
+		Definition: "params:\n  - name: v\n    type: string\n    eval: \"`exit 3`\"\nsteps:\n  - name: read\n    action: mcp.call\n    with: {connection: work, tool: search}\n",
+	}
+	assert.True(t, declaresConnections(t.Context(), task))
+}
+
+// A held run whose wait passes says that the matching workers must support
+// the DAG's connections.
+func TestHeldDispatchFailureNamesConnections(t *testing.T) {
+	task := &dispatch.DispatchTask{WorkerSelector: map[string]string{"type": "gpu"}, NeedsConnectionTokens: true}
+	assert.Equal(t,
+		"no worker matched the selector {type: gpu} within 1m0s; the DAG declares connections, so the matching workers must support them: upgrade older ones",
+		heldDispatchFailure(task, time.Minute))
+}
+
+// A run bound to a worker node fails at once while its worker is offline,
+// even when dispatches are held for workers (RFC 013 §Matching).
+func TestDispatchToOfflineWorkerNodeRefused(t *testing.T) {
+	f := newHoldFixture(t, time.Hour)
+	task := cpuTask("run-bound")
+	task.WorkerSelector = nil
+	task.TargetWorkerId, task.BoundNode = "tokyo-gw", "tokyo-gw"
+
+	_, err := f.h.Dispatch(t.Context(), &coordinatorv1.DispatchRequest{Task: task})
+	require.Error(t, err)
+	st, ok := status.FromError(err)
+	require.True(t, ok)
+	assert.Equal(t, codes.FailedPrecondition, st.Code())
+	assert.Equal(t, `worker node "tokyo-gw" is offline`, st.Message())
+	assert.Nil(t, f.runs.attempts["run-bound"], "nothing is created when refused")
+
+	f.heartbeat(t, "tokyo-gw", nil)
+	_, err = f.h.Dispatch(t.Context(), &coordinatorv1.DispatchRequest{Task: task})
+	require.NoError(t, err, "accepted once the worker is online")
+}
+
 // Cancelling a held run aborts it and drops the task.
 func TestRequestCancelAbortsHeldDispatch(t *testing.T) {
 	f := newHoldFixture(t, time.Hour)
@@ -323,4 +412,87 @@ func TestRequestCancelAbortsHeldDispatch(t *testing.T) {
 
 	f.heartbeat(t, "worker-cpu", map[string]string{"type": "cpu"})
 	f.pollNone(t, "worker-cpu", map[string]string{"type": "cpu"})
+}
+
+// A task waiting for busy workers stays claimable however long it waits, so
+// its run starts once a worker frees up.
+func TestDropOrphanedDispatchesKeepsWaitingRun(t *testing.T) {
+	f := newHoldFixture(t, 0)
+	ctx := t.Context()
+
+	task := cpuTask("run-waiting")
+	task.WorkerSelector = map[string]string{"type": "gpu"}
+	_, err := f.h.Dispatch(ctx, &coordinatorv1.DispatchRequest{Task: task})
+	require.NoError(t, err)
+
+	DropOrphanedDispatchesForTest(f.h, time.Now().Add(time.Hour))
+
+	polled, err := f.h.Poll(ctx, &coordinatorv1.PollRequest{
+		WorkerId: "worker-gpu", PollerId: "p1", Labels: map[string]string{"type": "gpu"},
+	})
+	require.NoError(t, err)
+	require.NotNil(t, polled.Task)
+	assert.Equal(t, "run-waiting", polled.Task.DagRunId)
+}
+
+// A long-pending task is dropped once its run no longer awaits it, such as a
+// run dequeued or deleted before any worker claimed it, so it neither starts
+// later nor holds a queue slot. A run that cannot be read keeps its task for
+// the next pass.
+func TestDropOrphanedDispatchesChecksRun(t *testing.T) {
+	tests := []struct {
+		name    string
+		moveOn  func(t *testing.T, f *holdFixture, runID string)
+		dropped bool
+	}{
+		{
+			name: "aborted",
+			moveOn: func(t *testing.T, f *holdFixture, runID string) {
+				attempt := f.runs.attempts[runID]
+				runStatus := f.status(t, runID)
+				runStatus.Status = ir.Aborted
+				require.NoError(t, attempt.Write(t.Context(), *runStatus))
+			},
+			dropped: true,
+		},
+		{
+			name: "missing",
+			moveOn: func(_ *testing.T, f *holdFixture, runID string) {
+				f.runs.mu.Lock()
+				delete(f.runs.attempts, runID)
+				f.runs.mu.Unlock()
+			},
+			dropped: true,
+		},
+		{
+			name: "unreadable",
+			moveOn: func(_ *testing.T, f *holdFixture, _ string) {
+				f.runs.mu.Lock()
+				f.runs.findAttemptErr = errors.New("storage unavailable")
+				f.runs.mu.Unlock()
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			f := newHoldFixture(t, 0)
+			ctx := t.Context()
+
+			task := cpuTask("run-" + tt.name)
+			task.WorkerSelector = map[string]string{"type": "gpu"}
+			_, err := f.h.Dispatch(ctx, &coordinatorv1.DispatchRequest{Task: task})
+			require.NoError(t, err)
+			tt.moveOn(t, f, task.DagRunId)
+
+			DropOrphanedDispatchesForTest(f.h, time.Now().Add(time.Hour))
+
+			stale, err := f.dispatches.ListStalePending(ctx, time.Now().Add(time.Hour))
+			require.NoError(t, err)
+			if tt.dropped {
+				assert.Empty(t, stale)
+				return
+			}
+			require.Len(t, stale, 1)
+		})
+	}
 }

@@ -39,9 +39,29 @@ type QueueRequest struct {
 	TriggerActor string
 	ParallelItem string
 	ScheduleTime string
+	// ScheduleWindow is the window the slot at ScheduleTime owns.
+	ScheduleWindow ir.ScheduleWindow
+	// Dates are the run's dates. When nil, the run resolves them as it
+	// starts.
+	Dates []ir.DateValue
+	// DefaultSlot marks ScheduleTime as the default slot of a run that
+	// named none.
+	DefaultSlot  bool
 	ProfileName  string
 	DefinitionID string
 	NoReuse      bool
+	// BackfillID names the backfill the run belongs to, which also gives
+	// the run low queue priority.
+	BackfillID string
+	// TriggerSubject and RetryDisabled are run ownership attributes kept by
+	// every later attempt.
+	TriggerSubject *ir.TriggerSubject
+	RetryDisabled  bool
+	// TargetNodes narrows the run's steps with nodes to the nodes it names.
+	TargetNodes []string
+	// BoundWorker is the worker node the run is bound to (BoundWorker), or
+	// empty.
+	BoundWorker string
 
 	AttemptOptions persis.DAGRunCreateAttemptOptions
 
@@ -112,7 +132,7 @@ func EnqueueRun(ctx context.Context, req QueueRequest) (*QueuedRun, error) {
 		return nil, err
 	}
 
-	if err := req.QueueStore.Enqueue(ctx, queueName, queue.QueuePriorityLow, dagRun); err != nil {
+	if err := req.QueueStore.Enqueue(ctx, queueName, queue.PriorityOf(&status), dagRun); err != nil {
 		return nil, joinCloseAndEnqueue(
 			wrapCloseErr(writeResult.closeErr),
 			fmt.Errorf("failed to enqueue DAG run: %w", err),
@@ -192,10 +212,17 @@ func queuedStatus(req QueueRequest, dagRun ir.DAGRunRef, attemptID, logFile, arc
 		ir.WithRuntimeProfile(req.ProfileName, "", nil),
 		ir.WithDAGDefinitionID(req.DefinitionID),
 		ir.WithNoReuse(req.NoReuse),
+		ir.WithEphemeral(req.AttemptOptions.Ephemeral),
+		ir.WithBackfillID(req.BackfillID),
+		ir.WithTriggerSubject(req.TriggerSubject),
+		ir.WithRetryDisabled(req.RetryDisabled),
+		ir.WithTargetNodes(req.TargetNodes),
+		ir.WithBoundWorker(req.BoundWorker),
 	}
 	if req.ScheduleTime != "" {
-		opts = append(opts, ir.WithScheduleTime(req.ScheduleTime))
+		opts = append(opts, ir.WithScheduleTime(req.ScheduleTime), ir.WithScheduleWindow(req.ScheduleWindow))
 	}
+	opts = append(opts, ir.WithDates(req.Dates), ir.WithDefaultSlot(req.DefaultSlot))
 
 	return ir.NewStatusBuilder(req.DAG).Create(req.DAGRunID, ir.Queued, 0, time.Time{}, opts...)
 }

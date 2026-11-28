@@ -45,6 +45,20 @@ func TestParseTopicSharesActivityAcrossConnections(t *testing.T) {
 	assert.Equal(t, "dagrunactivity:hours=24&workspace=ops", parsed.Key)
 }
 
+// The change feed has one topic, with a fixed identifier that an older
+// server rejects for this topic alone.
+func TestParseTopicTakesOneRunChangesTopic(t *testing.T) {
+	parsed, err := ParseTopic("dagrunchanges:all")
+	require.NoError(t, err)
+	assert.Equal(t, TopicTypeDAGRunChanges, parsed.Type)
+	assert.Equal(t, "dagrunchanges:all", parsed.Key)
+
+	for _, bad := range []string{"dagrunchanges:", "dagrunchanges:window=86400"} {
+		_, err := ParseTopic(bad)
+		assert.Error(t, err, bad)
+	}
+}
+
 func TestParseTopicRejectsMalformedQuery(t *testing.T) {
 	_, err := ParseTopic("dagruns:%ZZ")
 	require.Error(t, err)
@@ -57,6 +71,24 @@ func TestParseTopicAcceptsSubDAGRunIdentifier(t *testing.T) {
 	assert.Equal(t, TopicTypeSubDAGRun, parsed.Type)
 	assert.Equal(t, "billing/run-1/sub-1", parsed.Identifier)
 	assert.Equal(t, "subdagrun:billing/run-1/sub-1", parsed.Key)
+}
+
+// A DAG history topic may also list the backfill runs, and takes no other
+// parameter.
+func TestParseTopicDAGHistoryWithBackfill(t *testing.T) {
+	parsed, err := ParseTopic("daghistory:etl.yaml?includeBackfill=true")
+	require.NoError(t, err)
+	assert.Equal(t, "daghistory:etl.yaml?includeBackfill=true", parsed.Key)
+
+	for _, topic := range []string{
+		"daghistory:etl.yaml?limit=5",
+		"daghistory:etl.yaml?includeBackfill=true&limit=5",
+		"daghistory:..%2Fetl.yaml?includeBackfill=true",
+		"dag:etl.yaml?includeBackfill=true",
+	} {
+		_, err := ParseTopic(topic)
+		require.Error(t, err, topic)
+	}
 }
 
 func TestParseTopicRejectsDAGTraversalIdentifiers(t *testing.T) {

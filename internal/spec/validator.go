@@ -173,7 +173,7 @@ func validateBuildRuntimeOutputReferences(dag *ir.DAG, errs *ir.ErrorList) {
 	}
 	for _, field := range ReferenceFields(dag) {
 		for _, producer := range producers {
-			if !cmnvalue.HasStepRuntimeOutputReference(field.Value, producer.ID) {
+			if !field.Field.HasStepRuntimeOutputReference(field.Value, producer.ID) {
 				continue
 			}
 			*errs = append(*errs, ir.NewValidationError(field.Path, field.Value,
@@ -521,6 +521,10 @@ func validateParallelConfig(step ir.Step) ir.ErrorList {
 
 	if len(step.Parallel.Items) == 0 && step.Parallel.Variable == "" {
 		errs = append(errs, ir.NewValidationError("parallel", step.Parallel, fmt.Errorf("parallel must have either items array or variable reference")))
+	}
+
+	if step.Parallel.Separator != "" && step.Parallel.Variable == "" {
+		errs = append(errs, ir.NewValidationError("parallel.separator", step.Parallel.Separator, fmt.Errorf("parallel.separator requires a string item source")))
 	}
 
 	return errs

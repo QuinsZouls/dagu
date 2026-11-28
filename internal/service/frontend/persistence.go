@@ -4,14 +4,24 @@
 package frontend
 
 import (
+	"context"
+	"sync/atomic"
+
 	"github.com/dagucloud/dagu/v2/internal/audit"
 	authmodel "github.com/dagucloud/dagu/v2/internal/auth"
+	"github.com/dagucloud/dagu/v2/internal/connection"
+	"github.com/dagucloud/dagu/v2/internal/connection/broker"
+	"github.com/dagucloud/dagu/v2/internal/connection/connect"
+	"github.com/dagucloud/dagu/v2/internal/connection/toolcatalog"
 	"github.com/dagucloud/dagu/v2/internal/dagpin"
 	"github.com/dagucloud/dagu/v2/internal/dagsettings"
 	"github.com/dagucloud/dagu/v2/internal/eventstore"
 	"github.com/dagucloud/dagu/v2/internal/incident"
+	"github.com/dagucloud/dagu/v2/internal/inventory"
 	"github.com/dagucloud/dagu/v2/internal/notification"
+	"github.com/dagucloud/dagu/v2/internal/persis"
 	"github.com/dagucloud/dagu/v2/internal/profile"
+	"github.com/dagucloud/dagu/v2/internal/project"
 	"github.com/dagucloud/dagu/v2/internal/remotenode"
 	"github.com/dagucloud/dagu/v2/internal/secret"
 	authservice "github.com/dagucloud/dagu/v2/internal/service/auth"
@@ -26,6 +36,7 @@ import (
 type Stores struct {
 	WorkspaceBaseConfig  dagsettings.BaseConfigProvider
 	BaseConfig           dagsettings.BaseConfigStore
+	Calendar             persis.CalendarStore
 	AuthService          *authservice.Service
 	UserStore            authmodel.UserStore
 	AuthSetupRequired    bool
@@ -46,4 +57,41 @@ type Stores struct {
 	Audit                audit.Store
 	Event                *eventstore.Service
 	View                 view.Store
+	Inventory            inventory.Store
+	HostKeys             inventory.HostKeyStore
+	WorkerNodes          inventory.WorkerNodeStore
+	// Projects is the project registry. It is nil while projects are off.
+	Projects project.Registry
+	// Connections keeps OAuth apps and connections. It is nil without
+	// encrypted storage, as Connect, ToolCatalog, and ConnectEvents are.
+	Connections connection.Store
+	// Connect runs connect sessions.
+	Connect *connect.Engine
+	// ToolCatalog reads the tool catalogs of connections. It is the
+	// process's one reader, which Connect's probes also save through.
+	ToolCatalog *toolcatalog.Reader
+	// ConnectEvents receives what Connect reports.
+	ConnectEvents *ConnectEvents
+	// RecordConnectionStatus records a status change that this process
+	// made to a connection or an OAuth app.
+	RecordConnectionStatus func(context.Context, broker.StatusChange)
+}
+
+// ConnectEvents passes the reports of a connect engine, which the stores
+// build before the API exists, to the handler that the server sets. A
+// report that comes before the handler is set is dropped.
+type ConnectEvents struct {
+	revoked atomic.Pointer[func(context.Context, connect.Revocation)]
+}
+
+// Revoked passes r to the handler that HandleRevoked set.
+func (e *ConnectEvents) Revoked(ctx context.Context, r connect.Revocation) {
+	if fn := e.revoked.Load(); fn != nil {
+		(*fn)(ctx, r)
+	}
+}
+
+// HandleRevoked sets the handler of Revoked.
+func (e *ConnectEvents) HandleRevoked(fn func(context.Context, connect.Revocation)) {
+	e.revoked.Store(&fn)
 }

@@ -18,6 +18,7 @@ import (
 
 	"github.com/dagucloud/dagu/v2/internal/cmn/mailer"
 	"github.com/dagucloud/dagu/v2/internal/cmn/mailer/oauthconfig"
+	"github.com/dagucloud/dagu/v2/internal/cmn/netutil"
 	"github.com/google/uuid"
 
 	"github.com/dagucloud/dagu/v2/internal/eventstore"
@@ -50,6 +51,15 @@ var supportedEvents = []eventstore.EventType{
 	eventstore.TypeDAGRunAborted,
 	eventstore.TypeDAGRunRejected,
 }
+
+// routeEvents are the events a route may select: the run events and the
+// connection events, which only routes deliver. A route that selects none
+// receives defaultEvents, so routes saved before connection events existed
+// keep receiving only run events.
+var routeEvents = append(slices.Clone(supportedEvents),
+	eventstore.TypeConnectionNeedsAttention,
+	eventstore.TypeConnectionRestored,
+)
 
 var (
 	ErrSettingsNotFound   = errors.New("notification settings not found")
@@ -333,17 +343,25 @@ type PublicTelegramTarget struct {
 	MessageTemplate    string `json:"messageTemplate,omitempty"`
 }
 
+// Store keeps a project's DAG routes and route sets, and reaches the
+// server-wide channels and notification settings through its ChannelStore.
 type Store interface {
+	ChannelStore
 	Save(ctx context.Context, settings *Settings) error
 	GetByDAGName(ctx context.Context, dagName string) (*Settings, error)
 	List(ctx context.Context) ([]*Settings, error)
 	DeleteByDAGName(ctx context.Context, dagName string) error
-	SaveWorkspaceSettings(ctx context.Context, settings *WorkspaceSettings) error
-	GetWorkspaceSettings(ctx context.Context) (*WorkspaceSettings, error)
 	SaveRouteSet(ctx context.Context, routeSet *RouteSet) error
 	GetRouteSet(ctx context.Context, scope RouteScope, workspace string) (*RouteSet, error)
 	ListRouteSets(ctx context.Context) ([]*RouteSet, error)
 	DeleteRouteSet(ctx context.Context, scope RouteScope, workspace string) error
+}
+
+// ChannelStore keeps the notification channels and notification settings
+// that every project shares.
+type ChannelStore interface {
+	SaveWorkspaceSettings(ctx context.Context, settings *WorkspaceSettings) error
+	GetWorkspaceSettings(ctx context.Context) (*WorkspaceSettings, error)
 	SaveChannel(ctx context.Context, channel *Channel) error
 	GetChannel(ctx context.Context, channelID string) (*Channel, error)
 	ListChannels(ctx context.Context) ([]*Channel, error)
@@ -520,7 +538,7 @@ func normalizeRoute(route *Route) error {
 	if route.ChannelID == "" {
 		return fmt.Errorf("%w: notification route channel id is required", ErrInvalidSettings)
 	}
-	events, err := normalizeEventList(route.Events, false)
+	events, err := normalizeEventList(route.Events, routeEvents, false)
 	if err != nil {
 		return err
 	}
@@ -582,7 +600,7 @@ func normalizeSubscription(subscription *Subscription) error {
 	if subscription.ChannelID == "" {
 		return fmt.Errorf("%w: notification channel id is required", ErrInvalidSettings)
 	}
-	events, err := normalizeEventList(subscription.Events, false)
+	events, err := normalizeEventList(subscription.Events, supportedEvents, false)
 	if err != nil {
 		return err
 	}
@@ -596,7 +614,7 @@ func normalizeTarget(target *Target) error {
 		target.ID = uuid.New().String()
 	}
 	target.Name = strings.TrimSpace(target.Name)
-	events, err := normalizeEventList(target.Events, false)
+	events, err := normalizeEventList(target.Events, supportedEvents, false)
 	if err != nil {
 		return err
 	}
@@ -712,13 +730,13 @@ func validateEmails(values []string) error {
 	return nil
 }
 
-func normalizeEventList(values []eventstore.EventType, requireNonEmpty bool) ([]eventstore.EventType, error) {
+func normalizeEventList(values, supported []eventstore.EventType, requireNonEmpty bool) ([]eventstore.EventType, error) {
 	events := make([]eventstore.EventType, 0, len(values))
 	for _, event := range values {
 		if event == "" {
 			continue
 		}
-		if !slices.Contains(supportedEvents, event) {
+		if !slices.Contains(supported, event) {
 			return nil, fmt.Errorf("%w: %s", ErrUnsupportedEvent, event)
 		}
 		if !slices.Contains(events, event) {
@@ -801,13 +819,7 @@ func isBlockedPrivateHostLiteral(host string) bool {
 	if err != nil {
 		return false
 	}
-	addr = addr.Unmap()
-	return addr.IsLoopback() ||
-		addr.IsPrivate() ||
-		addr.IsLinkLocalUnicast() ||
-		addr.IsLinkLocalMulticast() ||
-		addr.IsMulticast() ||
-		addr.IsUnspecified()
+	return netutil.IsPrivateAddr(addr)
 }
 
 func IsEventEnabled(settings *Settings, event eventstore.EventType) bool {

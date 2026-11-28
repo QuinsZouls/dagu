@@ -6,11 +6,13 @@ package runtime
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 
@@ -18,6 +20,7 @@ import (
 	"github.com/dagucloud/dagu/v2/internal/cmn/logger"
 	"github.com/dagucloud/dagu/v2/internal/cmn/logger/tag"
 	"github.com/dagucloud/dagu/v2/internal/cmn/masking"
+	cmnvalue "github.com/dagucloud/dagu/v2/internal/cmn/value"
 	"github.com/dagucloud/dagu/v2/internal/runctx"
 	"github.com/dagucloud/dagu/v2/internal/runtime/executor"
 )
@@ -63,6 +66,17 @@ func (oc *OutputCoordinator) StdoutFile() string {
 	return oc.stdoutFileName
 }
 
+// stderrLog returns the writer of the stderr log of the step, or io.Discard
+// before the setup of the writers.
+func (oc *OutputCoordinator) stderrLog() io.Writer {
+	oc.mu.Lock()
+	defer oc.mu.Unlock()
+	if oc.stderrWriter == nil {
+		return io.Discard
+	}
+	return oc.stderrWriter
+}
+
 func (oc *OutputCoordinator) lock() {
 	oc.mu.Lock()
 }
@@ -72,7 +86,7 @@ func (oc *OutputCoordinator) unlock() {
 }
 
 // setupMasker creates a masker for environment variable masking.
-func (oc *OutputCoordinator) setupMasker(ctx context.Context, _ NodeData) error {
+func (oc *OutputCoordinator) setupMasker(ctx context.Context, data NodeData) error {
 	oc.mu.Lock()
 	defer oc.mu.Unlock()
 
@@ -88,8 +102,10 @@ func (oc *OutputCoordinator) setupMasker(ctx context.Context, _ NodeData) error 
 		secretEnvs = append(secretEnvs, k+"="+v)
 	}
 
-	// Create masker if there are secrets to mask
-	if len(secretEnvs) > 0 {
+	// Create masker if there are secrets to mask. A step that uses a
+	// connection gets one in any case, so that it can mask tokens minted
+	// while it runs and Google token formats in its logs.
+	if len(secretEnvs) > 0 || stepConnection(data.Step) != "" {
 		oc.masker = masking.NewMasker(masking.SourcedEnvVars{
 			Secrets: secretEnvs,
 		})
@@ -98,6 +114,17 @@ func (oc *OutputCoordinator) setupMasker(ctx context.Context, _ NodeData) error 
 	}
 
 	return nil
+}
+
+// addSecrets makes the step's logs mask values from now on. A step without
+// secrets or a connection has no masker, and masks nothing.
+func (oc *OutputCoordinator) addSecrets(values ...string) {
+	oc.mu.Lock()
+	masker := oc.masker
+	oc.mu.Unlock()
+	if masker != nil {
+		masker.Add(values...)
+	}
 }
 
 func (oc *OutputCoordinator) setup(ctx context.Context, data NodeData) (err error) {
@@ -212,6 +239,31 @@ func (oc *OutputCoordinator) setupExecutorIO(ctx context.Context, cmd executor.E
 
 func (oc *OutputCoordinator) flushWriters() error {
 	return oc.flushWritersWithMode(false)
+}
+
+// logSizes writes out what earlier executions left buffered and returns
+// the sizes of the local stdout and stderr logs. A merged log gives its size
+// for both, and a log streamed to a remote writer gives 0.
+func (oc *OutputCoordinator) logSizes() (stdout, stderr int64) {
+	_ = oc.flushWriters()
+	oc.mu.Lock()
+	defer oc.mu.Unlock()
+	stdout = openFileSize(oc.stdoutFile)
+	if oc.stderrFile == nil && oc.stderrFileName == oc.stdoutFileName {
+		return stdout, stdout
+	}
+	return stdout, openFileSize(oc.stderrFile)
+}
+
+func openFileSize(file *os.File) int64 {
+	if file == nil {
+		return 0
+	}
+	info, err := file.Stat()
+	if err != nil {
+		return 0
+	}
+	return info.Size()
 }
 
 func (oc *OutputCoordinator) flushWritersIfDue() error {
@@ -344,7 +396,7 @@ func (oc *OutputCoordinator) setupStdoutRedirect(ctx context.Context, data NodeD
 		return nil
 	}
 
-	file, err := oc.setupFile(ctx, data.Step.Stdout, data.Step.StdoutArtifact != "")
+	file, err := oc.setupFile(ctx, data.Step.Name, data.Step.Stdout, data.Step.StdoutArtifact != "")
 	if err != nil {
 		return fmt.Errorf("failed to setup stdout file: %w", err)
 	}
@@ -363,7 +415,7 @@ func (oc *OutputCoordinator) setupStderrRedirect(ctx context.Context, data NodeD
 		return nil
 	}
 
-	file, err := oc.setupFile(ctx, data.Step.Stderr, data.Step.StderrArtifact != "")
+	file, err := oc.setupFile(ctx, data.Step.Name, data.Step.Stderr, data.Step.StderrArtifact != "")
 	if err != nil {
 		return fmt.Errorf("failed to setup stderr file: %w", err)
 	}
@@ -457,18 +509,27 @@ func (oc *OutputCoordinator) setupRemoteWriters(ctx context.Context, data NodeDa
 	stepName := data.Step.Name
 
 	// Create streaming writers for stdout and stderr
-	oc.stdoutWriter = factory.NewStepWriter(ctx, stepName, runctx.StreamTypeStdout)
+	oc.stdoutWriter = oc.newStreamWriter(factory.NewStepWriter(ctx, stepName, runctx.StreamTypeStdout))
 	oc.stdoutFileName = data.State.Stdout // Keep path for status reporting
 
 	// Check if stdout and stderr should be merged
 	if data.State.Stdout == data.State.Stderr {
 		oc.stderrWriter = oc.stdoutWriter
 	} else {
-		oc.stderrWriter = factory.NewStepWriter(ctx, stepName, runctx.StreamTypeStderr)
+		oc.stderrWriter = oc.newStreamWriter(factory.NewStepWriter(ctx, stepName, runctx.StreamTypeStderr))
 	}
 	oc.stderrFileName = data.State.Stderr
 
 	return nil
+}
+
+// newStreamWriter returns a writer for a remote log stream, masking secrets
+// when a masker is available.
+func (oc *OutputCoordinator) newStreamWriter(stream io.WriteCloser) io.Writer {
+	if oc.masker == nil {
+		return stream
+	}
+	return newMaskingStreamWriter(stream, oc.masker)
 }
 
 // setupLocalWriters creates file-based writers (original behavior)
@@ -485,7 +546,7 @@ func (oc *OutputCoordinator) setupLocalWriters(_ context.Context, data NodeData)
 	// Wrap with MaskingWriter if masker is available
 	var stdoutWriter io.Writer = oc.stdoutFile
 	if oc.masker != nil {
-		stdoutWriter = masking.NewMaskingWriter(oc.stdoutFile, oc.masker)
+		stdoutWriter = masking.NewLogMaskingWriter(oc.stdoutFile, oc.masker)
 	}
 	oc.stdoutWriter = newSafeBufferedWriter(stdoutWriter)
 	oc.stdoutFileName = data.State.Stdout
@@ -505,7 +566,7 @@ func (oc *OutputCoordinator) setupLocalWriters(_ context.Context, data NodeData)
 		// Wrap with MaskingWriter if masker is available
 		var stderrWriter io.Writer = oc.stderrFile
 		if oc.masker != nil {
-			stderrWriter = masking.NewMaskingWriter(oc.stderrFile, oc.masker)
+			stderrWriter = masking.NewLogMaskingWriter(oc.stderrFile, oc.masker)
 		}
 		oc.stderrWriter = newSafeBufferedWriter(stderrWriter)
 		oc.stderrFileName = data.State.Stderr
@@ -514,12 +575,19 @@ func (oc *OutputCoordinator) setupLocalWriters(_ context.Context, data NodeData)
 	return nil
 }
 
-func (oc *OutputCoordinator) setupFile(ctx context.Context, filePath string, artifact bool) (*os.File, error) {
+func (oc *OutputCoordinator) setupFile(ctx context.Context, stepName, filePath string, artifact bool) (*os.File, error) {
 	absFilePath := filePath
 	if !filepath.IsAbs(absFilePath) {
 		dir := GetEnv(ctx).WorkingDir
 		absFilePath = filepath.Join(dir, absFilePath)
 		absFilePath = filepath.Clean(absFilePath)
+	}
+	if rCtx, ok := LookupDAGContext(ctx); ok && !artifact {
+		moved, err := moveRedirect(rCtx.RedirectRoot, stepName, absFilePath)
+		if err != nil {
+			return nil, err
+		}
+		absFilePath = moved
 	}
 
 	open := fileutil.OpenOrCreateFile
@@ -527,13 +595,80 @@ func (oc *OutputCoordinator) setupFile(ctx context.Context, filePath string, art
 		// Keep existing content until an attempt starts, and avoid append mode:
 		// Windows does not allow truncating an append-mode file.
 		open = fileutil.OpenOrCreateFileForRandomWrite
+	} else if untrustedRun(ctx) {
+		open = func(path string) (*os.File, error) {
+			return OpenStepFile(ctx, path, os.O_CREATE|os.O_WRONLY|os.O_APPEND|os.O_SYNC, 0o600)
+		}
 	}
 	file, err := open(absFilePath)
+	// Artifact parents are created and validated when the path is resolved.
+	if !artifact && errors.Is(err, os.ErrNotExist) {
+		if err := createRedirectParent(filePath, absFilePath); err != nil {
+			return nil, err
+		}
+		file, err = open(absFilePath)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("failed to open file %q: %w", absFilePath, err)
 	}
 
 	return file, nil
+}
+
+// moveRedirect returns where the redirect of the named step to path, an
+// absolute path, is written under root. A parent directory that exists at the
+// configured path is created below the root, so only a missing parent takes
+// the checks of createRedirectParent, as at the configured path.
+func moveRedirect(root runctx.RedirectRoot, stepName, path string) (string, error) {
+	if root.Dir == "" || slices.Contains(root.Keep, stepName) {
+		return path, nil
+	}
+	// A .. left in the path would climb out of the root once joined to it.
+	path = filepath.Clean(path)
+	volume := filepath.VolumeName(path)
+	// A volume such as C: or \\host\share becomes one directory name.
+	volumeDir := strings.Map(func(r rune) rune {
+		if r == ':' || r == '\\' || r == '/' {
+			return -1
+		}
+		return r
+	}, volume)
+	moved := filepath.Join(root.Dir, volumeDir, path[len(volume):])
+	if info, err := fileutil.Stat(filepath.Dir(path)); err == nil && info.IsDir() {
+		if err := fileutil.MkdirAll(filepath.Dir(moved), 0o750); err != nil {
+			return "", fmt.Errorf("failed to create parent directories for %q: %w", moved, err)
+		}
+	}
+	return moved, nil
+}
+
+// createRedirectParent creates the missing parent directories of a plain
+// redirect path. A path that is unlikely to name a deliberate location fails
+// instead, so that a mistake cannot become a stray directory and a passing step.
+func createRedirectParent(raw, absPath string) error {
+	normalized := strings.ReplaceAll(raw, `\`, "/")
+	segments := strings.Split(normalized, "/")
+	last := segments[len(segments)-1]
+
+	var reason string
+	switch {
+	case cmnvalue.HasAnyReference(normalized):
+		reason = "the path has an unresolved reference"
+	case segments[0] == "~":
+		reason = "~ is not expanded in redirect paths"
+	case slices.Contains(segments, ".."):
+		reason = "the path has a .. segment"
+	case last == "" || last == ".":
+		reason = "the path does not name a file"
+	}
+	if reason != "" {
+		return fmt.Errorf("cannot create parent directories for %q: %s", raw, reason)
+	}
+
+	if err := fileutil.MkdirAll(filepath.Dir(absPath), 0o750); err != nil {
+		return fmt.Errorf("failed to create parent directories for %q: %w", absPath, err)
+	}
+	return nil
 }
 
 func (oc *OutputCoordinator) capturedOutput(ctx context.Context) (string, error) {

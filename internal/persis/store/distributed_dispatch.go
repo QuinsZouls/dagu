@@ -94,11 +94,13 @@ type dispatchTaskIndexEntry struct {
 	enqueuedAt     int64
 	claimedAt      int64
 	// holdUntil is the task's HoldUntil in Unix milliseconds, 0 when the
-	// task was not held for a worker. A held record outlives the reservation
-	// TTL and is dropped by the coordinator, never by expiry.
+	// task was not held for a worker.
 	holdUntil int64
 	createdAt time.Time
 	updatedAt time.Time
+
+	// needsConnectionTokens is the task's NeedsConnectionTokens.
+	needsConnectionTokens bool
 }
 
 type dispatchTaskPayload struct {
@@ -277,17 +279,20 @@ func (idx *dispatchTaskIndex) invalidateDerivedState() {
 // candidatePendingIDs returns a copy of the matching pending IDs so callers
 // may mutate the index while iterating. The copy is allocated lazily so a
 // scan with no match costs nothing.
-func (idx *dispatchTaskIndex) candidatePendingIDs(workerID string, workerLabels map[string]string) []string {
+func (idx *dispatchTaskIndex) candidatePendingIDs(claim dispatch.DispatchTaskClaim) []string {
 	var ids []string
 	for i, id := range idx.pendingIDs {
 		entry, ok := idx.pending[id]
 		if !ok {
 			continue
 		}
-		if entry.targetWorkerID != "" && entry.targetWorkerID != workerID {
+		if entry.targetWorkerID != "" && entry.targetWorkerID != claim.WorkerID {
 			continue
 		}
-		if !matchesDispatchSelector(workerLabels, entry.workerSelector) {
+		if entry.needsConnectionTokens && !claim.ConnectionTokens {
+			continue
+		}
+		if !ir.MatchWorkerSelector(claim.Labels, entry.workerSelector) {
 			continue
 		}
 		if ids == nil {
@@ -301,15 +306,6 @@ func (idx *dispatchTaskIndex) candidatePendingIDs(workerID string, workerLabels 
 func (idx *dispatchTaskIndex) hasExpired(now time.Time, ttl time.Duration) bool {
 	if idx == nil {
 		return false
-	}
-	for _, entry := range idx.pending {
-		if entry.holdUntil != 0 {
-			continue
-		}
-		enqueuedAt := dispatchRecordTimestamp(entry.enqueuedAt, entry.createdAt)
-		if now.Sub(enqueuedAt) >= ttl {
-			return true
-		}
 	}
 	for _, entry := range idx.claims {
 		claimedAt := dispatchRecordTimestamp(entry.claimedAt, entry.updatedAt)
@@ -359,6 +355,7 @@ func dispatchTaskIndexEntryFromRecord(rec *persis.Record, payload dispatchTaskPa
 		entry.attemptKey = payload.Task.AttemptKey
 		entry.targetWorkerID = payload.Task.TargetWorkerID
 		entry.workerSelector = maps.Clone(payload.Task.WorkerSelector)
+		entry.needsConnectionTokens = payload.Task.NeedsConnectionTokens
 		if !payload.Task.HoldUntil.IsZero() {
 			entry.holdUntil = payload.Task.HoldUntil.UnixMilli()
 		}
@@ -366,20 +363,19 @@ func dispatchTaskIndexEntryFromRecord(rec *persis.Record, payload dispatchTaskPa
 	return entry
 }
 
-// heldState tells a held pending task apart from an ordinary one: a held task
-// is never recycled by the reservation TTL, and once its wait has passed it
-// is no longer claimable and waits for the coordinator to drop it.
-func heldState(holdUntil time.Time, now time.Time) (held, expired bool) {
-	if holdUntil.IsZero() {
-		return false, false
-	}
-	return true, !now.Before(holdUntil)
+// holdExpired reports whether the wait of a held pending task has passed at
+// now. Such a task is no longer claimable and waits for the coordinator to
+// drop it.
+func holdExpired(holdUntil time.Time, now time.Time) bool {
+	return !holdUntil.IsZero() && !now.Before(holdUntil)
 }
 
-// dispatchNoMatchKey identifies a worker and label set in the no-match
-// cache. Every field is length-prefixed so boundaries stay unambiguous
-// regardless of the bytes in the worker ID, keys, and values.
-func dispatchNoMatchKey(workerID string, labels map[string]string) string {
+// dispatchNoMatchKey identifies a claim's worker, label set, and whether
+// it takes connection tokens in the no-match cache. Every field is
+// length-prefixed so boundaries stay unambiguous regardless of the bytes
+// in the worker ID, keys, and values.
+func dispatchNoMatchKey(claim dispatch.DispatchTaskClaim) string {
+	workerID, labels := claim.WorkerID, claim.Labels
 	workerIDLength := strconv.Itoa(len(workerID))
 	keys := make([]string, 0, len(labels))
 	size := len(workerIDLength) + 1 + len(workerID)
@@ -389,7 +385,12 @@ func dispatchNoMatchKey(workerID string, labels map[string]string) string {
 	}
 	sort.Strings(keys)
 	var b strings.Builder
-	b.Grow(size)
+	b.Grow(size + 1)
+	if claim.ConnectionTokens {
+		b.WriteByte('t')
+	} else {
+		b.WriteByte('f')
+	}
 	b.WriteString(workerIDLength)
 	b.WriteByte(':')
 	b.WriteString(workerID)
@@ -405,8 +406,9 @@ func dispatchNoMatchKey(workerID string, labels map[string]string) string {
 	return b.String()
 }
 
-// WithDispatchReservationTTL sets how long pending and claimed dispatch
-// records can remain outstanding before cleanup recycles or removes them.
+// WithDispatchReservationTTL sets how long a claim can go unacknowledged before
+// its task returns to pending, and how long a queue admission can go without
+// execution evidence before cleanup releases it. A pending task never expires.
 func WithDispatchReservationTTL(ttl time.Duration) DispatchTaskStoreOption {
 	return func(store *DispatchTaskStore) {
 		store.reservationTTL = normalizeDispatchReservationTTL(ttl)
@@ -503,7 +505,12 @@ func (s *DispatchTaskStore) reconcileDispatchIndexIDsIfDue(ctx context.Context, 
 	if !s.index.reconcileDue(now) {
 		return false, nil
 	}
+	return s.reconcileDispatchIndexIDs(ctx, now)
+}
 
+// reconcileDispatchIndexIDs rebuilds the index when the stored record IDs
+// differ from the indexed ones, as after another coordinator's writes.
+func (s *DispatchTaskStore) reconcileDispatchIndexIDs(ctx context.Context, now time.Time) (bool, error) {
 	pendingIDs, err := s.listDispatchRecordIDs(ctx, dispatchPendingPrefix)
 	if err != nil {
 		return false, err
@@ -638,11 +645,11 @@ func (s *DispatchTaskStore) claimNextPending(ctx context.Context, claim dispatch
 	if len(s.index.pendingIDs) == 0 {
 		return nil, false, nil
 	}
-	noMatchKey := dispatchNoMatchKey(claim.WorkerID, claim.Labels)
+	noMatchKey := dispatchNoMatchKey(claim)
 	if s.index.hasNoMatch(noMatchKey) {
 		return nil, false, nil
 	}
-	ids := s.index.candidatePendingIDs(claim.WorkerID, claim.Labels)
+	ids := s.index.candidatePendingIDs(claim)
 	if len(ids) == 0 {
 		s.index.rememberNoMatch(noMatchKey)
 		return nil, false, nil
@@ -666,29 +673,20 @@ func (s *DispatchTaskStore) claimNextPending(ctx context.Context, claim dispatch
 			s.index.addPending(rec, payload)
 			continue
 		}
-		enqueuedAt := dispatchRecordTimestamp(payload.EnqueuedAt, rec.CreatedAt)
-		held, holdExpired := heldState(payload.Task.HoldUntil, now)
-		if holdExpired {
+		if holdExpired(payload.Task.HoldUntil, now) {
 			// The coordinator fails the run and drops the task.
 			s.index.addPending(rec, payload)
-			continue
-		}
-		if !held && now.Sub(enqueuedAt) >= s.reservationTTL {
-			if err := s.col.CompareAndDelete(ctx, rec); err != nil {
-				if errors.Is(err, persis.ErrNotFound) || errors.Is(err, persis.ErrConflict) {
-					s.index.removePending(id)
-					return nil, true, nil
-				}
-				return nil, false, err
-			}
-			s.index.removePending(id)
 			continue
 		}
 		if payload.Task.TargetWorkerID != "" && payload.Task.TargetWorkerID != claim.WorkerID {
 			s.index.addPending(rec, payload)
 			continue
 		}
-		if !matchesDispatchSelector(claim.Labels, payload.Task.WorkerSelector) {
+		if !ir.MatchWorkerSelector(claim.Labels, payload.Task.WorkerSelector) {
+			s.index.addPending(rec, payload)
+			continue
+		}
+		if payload.Task.NeedsConnectionTokens && !claim.ConnectionTokens {
 			s.index.addPending(rec, payload)
 			continue
 		}
@@ -911,6 +909,38 @@ func (s *DispatchTaskStore) HasOutstandingAttempt(ctx context.Context, attemptKe
 	if _, err := s.reconcileDispatchIndexIDsIfDue(ctx, time.Now().UTC()); err != nil {
 		return false, err
 	}
+	return s.indexedOutstandingAttempt(ctx, attemptKey)
+}
+
+// HasOutstandingAttemptUncached reports whether any pending or claimed record
+// matches attemptKey, including records other coordinators wrote since the
+// last periodic reconcile.
+func (s *DispatchTaskStore) HasOutstandingAttemptUncached(ctx context.Context, attemptKey string) (bool, error) {
+	if attemptKey == "" {
+		return false, nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if err := s.ensureDispatchIndex(ctx); err != nil {
+		return false, err
+	}
+	// A record moves between pending and claims by writing the new record
+	// before deleting the old one. One pass lists pending before claims, so
+	// a second pass sees any record the first missed mid-move.
+	for range 2 {
+		if _, err := s.reconcileDispatchIndexIDs(ctx, time.Now().UTC()); err != nil {
+			return false, err
+		}
+		outstanding, err := s.indexedOutstandingAttempt(ctx, attemptKey)
+		if err != nil || outstanding {
+			return outstanding, err
+		}
+	}
+	return false, nil
+}
+
+func (s *DispatchTaskStore) indexedOutstandingAttempt(ctx context.Context, attemptKey string) (bool, error) {
 	if err := s.recycleExpiredReservations(ctx); err != nil {
 		return false, err
 	}
@@ -963,13 +993,52 @@ func (s *DispatchTaskStore) ListExpiredHeld(ctx context.Context, now time.Time) 
 		if err != nil {
 			return nil, err
 		}
-		if _, holdExpired := heldState(taskHoldUntil(payload), now); !holdExpired {
+		if !holdExpired(taskHoldUntil(payload), now) {
 			s.index.addPending(rec, payload)
 			continue
 		}
 		expired = append(expired, cloneDispatchTask(payload.Task))
 	}
 	return expired, nil
+}
+
+// ListStalePending returns the pending tasks, held ones aside, enqueued before
+// cutoff. They stay claimable until the coordinator drops the ones whose runs
+// no longer await them.
+func (s *DispatchTaskStore) ListStalePending(ctx context.Context, cutoff time.Time) ([]*dispatch.DispatchTask, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if err := s.ensureDispatchIndex(ctx); err != nil {
+		return nil, err
+	}
+	var stale []*dispatch.DispatchTask
+	for _, id := range append([]string(nil), s.index.pendingIDs...) {
+		entry, ok := s.index.pending[id]
+		if !ok || !entry.hasTask || entry.holdUntil != 0 ||
+			!dispatchRecordTimestamp(entry.enqueuedAt, entry.createdAt).Before(cutoff) {
+			continue
+		}
+		rec, err := s.col.Get(ctx, id)
+		if err != nil {
+			if errors.Is(err, persis.ErrNotFound) {
+				s.index.removePending(id)
+				continue
+			}
+			return nil, err
+		}
+		payload, err := dispatchTaskPayloadFromRecord(rec)
+		if err != nil {
+			return nil, err
+		}
+		if payload.Task == nil || !payload.Task.HoldUntil.IsZero() ||
+			!dispatchRecordTimestamp(payload.EnqueuedAt, rec.CreatedAt).Before(cutoff) {
+			s.index.addPending(rec, payload)
+			continue
+		}
+		stale = append(stale, cloneDispatchTask(payload.Task))
+	}
+	return stale, nil
 }
 
 // DeletePending removes the pending tasks of an attempt. A task a worker has
@@ -1018,10 +1087,7 @@ func (s *DispatchTaskStore) recycleExpiredReservations(ctx context.Context) erro
 	if err := s.recycleExpiredClaims(ctx); err != nil {
 		return err
 	}
-	if err := s.removePendingRecordsWithActiveClaims(ctx); err != nil {
-		return err
-	}
-	return s.recycleExpiredPending(ctx)
+	return s.removePendingRecordsWithActiveClaims(ctx)
 }
 
 func (s *DispatchTaskStore) recycleExpiredClaims(ctx context.Context) error {
@@ -1179,50 +1245,6 @@ func (s *DispatchTaskStore) removePendingRecordsWithActiveClaims(ctx context.Con
 		}
 		enqueuedAt = dispatchRecordTimestamp(payload.EnqueuedAt, rec.CreatedAt)
 		if enqueuedAt.After(claimedAt) {
-			s.index.addPending(rec, payload)
-			continue
-		}
-		if err := s.col.CompareAndDelete(ctx, rec); err != nil {
-			if errors.Is(err, persis.ErrNotFound) || errors.Is(err, persis.ErrConflict) {
-				s.index.removePending(id)
-				continue
-			}
-			return err
-		}
-		s.index.removePending(id)
-	}
-	return nil
-}
-
-func (s *DispatchTaskStore) recycleExpiredPending(ctx context.Context) error {
-	if s.index == nil {
-		return nil
-	}
-	now := time.Now().UTC()
-	ids := append([]string(nil), s.index.pendingIDs...)
-	for _, id := range ids {
-		entry, ok := s.index.pending[id]
-		if !ok || entry.holdUntil != 0 {
-			continue
-		}
-		enqueuedAt := dispatchRecordTimestamp(entry.enqueuedAt, entry.createdAt)
-		if now.Sub(enqueuedAt) < s.reservationTTL {
-			continue
-		}
-		rec, err := s.col.Get(ctx, id)
-		if err != nil {
-			if errors.Is(err, persis.ErrNotFound) {
-				s.index.removePending(id)
-				continue
-			}
-			return err
-		}
-		payload, err := dispatchTaskPayloadFromRecord(rec)
-		if err != nil {
-			return err
-		}
-		enqueuedAt = dispatchRecordTimestamp(payload.EnqueuedAt, rec.CreatedAt)
-		if held, _ := heldState(taskHoldUntil(payload), now); held || now.Sub(enqueuedAt) < s.reservationTTL {
 			s.index.addPending(rec, payload)
 			continue
 		}
@@ -1484,16 +1506,4 @@ func clearDispatchTaskClaim(task *dispatch.DispatchTask) *dispatch.DispatchTask 
 	task.ClaimToken = ""
 	task.WorkerID = ""
 	return task
-}
-
-func matchesDispatchSelector(workerLabels, selector map[string]string) bool {
-	if len(selector) == 0 {
-		return true
-	}
-	for key, value := range selector {
-		if workerLabels[key] != value {
-			return false
-		}
-	}
-	return true
 }

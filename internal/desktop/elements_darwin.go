@@ -27,19 +27,26 @@ const (
 	chromiumWait = 300 * time.Millisecond
 	// maxDepth bounds the walk from an element up to its window.
 	maxDepth = 64
+	// menuCloseWait bounds how long a chosen option's menu takes to close
+	// and its button to show the option, looked at every menuClosePoll.
+	menuCloseWait = time.Second
+	menuClosePoll = 20 * time.Millisecond
+	// skippedLimit is how many elements are read looking for an element
+	// below the parent it names, when that parent does not hold it.
+	skippedLimit = 200
 )
 
 var (
-	errReadOnly = errors.New("the field is read-only")
-	errLeaf     = errors.New("the element has nothing to expand")
-	errClosed   = errors.New("elements closed")
+	errReadOnly error = refusal("the field is read-only")
+	errLeaf     error = refusal("the element has nothing to expand")
+	errClosed         = errors.New("elements closed")
 )
 
 // Attributes read for every element, in one request each. The order is
 // the index of each value in the answer.
 var elementAttributes = []string{
 	"AXRole", "AXSubrole", "AXTitle", "AXDescription", "AXValue", "AXIdentifier", "AXDOMIdentifier",
-	"AXPosition", "AXSize", "AXEnabled", "AXChildren", "AXTitleUIElement",
+	"AXPosition", "AXSize", "AXEnabled", "AXChildren", "AXTitleUIElement", "AXPlaceholderValue",
 }
 
 const (
@@ -55,6 +62,7 @@ const (
 	attrEnabled
 	attrChildren
 	attrTitleElement
+	attrPlaceholder
 )
 
 // axRoles maps Accessibility roles onto roles.
@@ -117,12 +125,21 @@ func OpenElements() (Elements, error) {
 		cfRelease(system)
 		return nil, errors.New("create the attribute list")
 	}
-	return &axElements{display: d, system: system, attributes: attributes, web: map[int32]bool{}}, nil
+	return &axElements{axReader: &axReader{display: d, system: system, attributes: attributes, web: map[int32]bool{}}}, nil
 }
 
 // axElements reads elements through the macOS Accessibility API. Requests
-// go to each application in turn, so the reader serializes them.
+// go to each application in turn, so the reader serializes them, with the
+// readers InWindow returns.
 type axElements struct {
+	*axReader
+	// scope is the window a reader InWindow returned reads in place of the
+	// one in front.
+	scope *WindowID
+}
+
+// axReader is what a reader and the readers InWindow returns share.
+type axReader struct {
 	mu         sync.Mutex
 	display    display
 	system     uintptr
@@ -133,7 +150,15 @@ type axElements struct {
 	closed bool
 }
 
+// InWindow reads one window of an application through the same reader.
+func (e *axElements) InWindow(w WindowID) Elements {
+	return &axElements{axReader: e.axReader, scope: &w}
+}
+
 func (e *axElements) Close() error {
+	if e.scope != nil {
+		return nil
+	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if e.closed {
@@ -162,6 +187,7 @@ type axNode struct {
 	title         string
 	description   string
 	value         string
+	placeholder   string
 	id            string
 	frame         cgRect
 	framed        bool
@@ -192,7 +218,7 @@ func (e *axElements) read(ref uintptr, pool *[]uintptr) (axNode, error) {
 	}
 	n := axNode{
 		role: text(attrRole), subrole: text(attrSubrole), title: text(attrTitle), description: text(attrDescription),
-		id: text(attrIdentifier),
+		id: text(attrIdentifier), placeholder: text(attrPlaceholder),
 	}
 	if n.id == "" {
 		n.id = text(attrDOMIdentifier)
@@ -250,13 +276,14 @@ func valueText(value uintptr) string {
 
 // element describes a node as an Element, without its window and path.
 func (e *axElements) element(n axNode, parentRole string) Element {
-	found := Element{Role: roleOf(n.role, n.subrole, parentRole), Name: n.title, ID: n.id, Label: n.label}
+	found := Element{Role: roleOf(n.role, n.subrole, parentRole), Name: n.title, ID: n.id, Label: n.label, Disabled: n.hasEnabled && !n.enabled}
 	if found.Name == "" {
 		found.Name = n.description
 	}
 	switch {
 	case n.subrole == "AXSecureTextField":
-		// A password field's value is never read.
+		// A password field's value is never read, and its placeholder, which
+		// it reports whether or not it holds anything, would claim it empty.
 	case found.Role == RoleCheckbox || found.Role == RoleRadio || found.Role == RoleTab:
 		// A checkbox or radio button holds its state, not text, so its value
 		// is its state as a boolean a person would read.
@@ -266,11 +293,13 @@ func (e *axElements) element(n axNode, parentRole string) Element {
 		case "0":
 			found.Value = "false"
 		}
-	case found.Role == RoleText && found.Name == "":
-		// Static text names itself with what it shows.
+	case (found.Role == RoleText || found.Role == RoleMenuItem) && found.Name == "":
+		// Static text names itself with what it shows, and so does an
+		// option of a web page's list box, whose text Chromium gives as
+		// its value.
 		found.Name = n.value
 	default:
-		found.Value = n.value
+		found.Value, found.Placeholder = n.value, n.placeholder
 	}
 	// A group, such as a titled box, is named by the element that titles it,
 	// as a group box is by its text on Windows.
@@ -298,11 +327,11 @@ type axWindow struct {
 func frontApplication() (uintptr, int32, error) {
 	pid := focusedApplication()
 	if pid == 0 {
-		return 0, 0, errors.New("no application is in front")
+		return 0, 0, ErrNoWindow
 	}
 	app := axUIElementCreateApplication(pid)
 	if app == 0 {
-		return 0, 0, errors.New("no application is in front")
+		return 0, 0, ErrNoWindow
 	}
 	return app, pid, nil
 }
@@ -328,7 +357,33 @@ func (e *axElements) frontWindow() (axWindow, error) {
 		}
 	}
 	if window == 0 {
-		return axWindow{}, errors.New("no window is in front")
+		return axWindow{}, ErrNoWindow
+	}
+	top, err := e.asWindow(window, pid)
+	top.web = web
+	return top, err
+}
+
+// top returns the window in front, or the window the reader is scoped to.
+// A scoped window that closed is not taken for another window of its
+// process that now has its frame.
+func (e *axElements) top() (axWindow, error) {
+	if e.scope == nil {
+		return e.frontWindow()
+	}
+	if !windowOpen(*e.scope) {
+		return axWindow{}, ErrNoWindow
+	}
+	pid := int32(e.scope.PID) //nolint:gosec // process ids fit 32 bits
+	app := axUIElementCreateApplication(pid)
+	if app == 0 {
+		return axWindow{}, ErrNoWindow
+	}
+	defer cfRelease(app)
+	web := e.openWeb(app, pid)
+	window := axWindowOf(app, *e.scope, e.display)
+	if window == 0 {
+		return axWindow{}, ErrNoWindow
 	}
 	top, err := e.asWindow(window, pid)
 	top.web = web
@@ -346,6 +401,11 @@ func (e *axElements) asWindow(ref uintptr, pid int32) (axWindow, error) {
 	}
 	window := e.element(n, "")
 	window.Role, window.Window, window.App = RoleWindow, window.Name, processApp(pid)
+	// A sheet holds its window until it is answered, as a modal alert holds
+	// the whole application; a panel that is not modal holds nothing.
+	if modal, _ := axBool(ref, "AXModal"); modal || n.role == "AXSheet" {
+		window.Role = RoleDialog
+	}
 	return axWindow{ref: ref, pid: pid, window: window}, nil
 }
 
@@ -377,7 +437,7 @@ func release(refs []uintptr) {
 
 func (e *axElements) FrontWindow() (Element, error) {
 	return with(e, func() (Element, error) {
-		top, err := e.frontWindow()
+		top, err := e.top()
 		if err != nil {
 			return Element{}, err
 		}
@@ -388,7 +448,7 @@ func (e *axElements) FrontWindow() (Element, error) {
 
 func (e *axElements) Find(sel Selector) ([]Element, error) {
 	return with(e, func() ([]Element, error) {
-		top, err := e.frontWindow()
+		top, err := e.top()
 		if err != nil {
 			return nil, err
 		}
@@ -419,13 +479,14 @@ func (e *axElements) Outline(window Element, limit int) ([]Element, error) {
 }
 
 // resolveWindow finds the window an element describes: the one in front,
-// or the window under the element's centre.
+// or the window under the element's centre. A reader scoped to a window
+// reads that one.
 func (e *axElements) resolveWindow(window Element) (axWindow, error) {
-	top, err := e.frontWindow()
+	top, err := e.top()
 	if err != nil {
 		return axWindow{}, err
 	}
-	if window.Name == "" || window.Name == top.window.Name || window.Bounds.Empty() {
+	if e.scope != nil || window.Name == "" || window.Name == top.window.Name || window.Bounds.Empty() {
 		return top, nil
 	}
 	cfRelease(top.ref)
@@ -470,8 +531,94 @@ func (e *axElements) At(x, y int) (Element, error) {
 			return Element{}, err
 		}
 		defer cfRelease(ref)
-		return e.place(ref)
+		found, err := e.place(ref)
+		if err == nil {
+			return found, nil
+		}
+		// Chromium draws a list box's open menu apart from any window; the
+		// option it shows is read from the list box in the window instead.
+		if option := e.openOption(ref); option != 0 {
+			defer cfRelease(option)
+			return e.place(option)
+		}
+		return Element{}, err
 	})
+}
+
+// openOption returns the option of the open pop-up button that a menu item
+// drawn outside any window shows, matched by its name, or 0 when there is
+// none. The caller releases it.
+func (e *axElements) openOption(item uintptr) uintptr {
+	var pool []uintptr
+	defer func() { release(pool) }()
+	shown, err := e.read(item, &pool)
+	var pid int32
+	if err != nil || shown.role != "AXMenuItem" || axUIElementGetPid(item, &pid) != axErrorSuccess {
+		return 0
+	}
+	name := NormalizeText(e.element(shown, "AXMenu").Name)
+	if name == "" {
+		return 0
+	}
+	app := axUIElementCreateApplication(pid)
+	if app == 0 {
+		return 0
+	}
+	defer cfRelease(app)
+	focused := axCopy(app, "AXFocusedUIElement")
+	if focused == 0 {
+		return 0
+	}
+	defer cfRelease(focused)
+	menu, popup := popupOf(focused)
+	if menu == 0 {
+		return 0
+	}
+	defer cfRelease(menu)
+	defer cfRelease(popup)
+	options := axCopy(menu, "AXChildren")
+	if options == 0 {
+		return 0
+	}
+	defer cfRelease(options)
+	list := cfArray(options)
+	var named []int
+	for i, option := range list {
+		if n, err := e.read(option, &pool); err == nil && NormalizeText(e.element(n, "AXMenu").Name) == name {
+			named = append(named, i)
+		}
+	}
+	switch {
+	case len(named) == 1:
+		return cfRetain(list[named[0]])
+	case len(named) > 1:
+		// Options that share a name are told apart by their place, which
+		// the drawn menu keeps; one that cannot be told apart is none.
+		if at := itemIndex(item); slices.Contains(named, at) {
+			return cfRetain(list[at])
+		}
+	}
+	return 0
+}
+
+// itemIndex is a menu item's place among its menu's items, or -1.
+func itemIndex(item uintptr) int {
+	menu := axCopy(item, "AXParent")
+	if menu == 0 {
+		return -1
+	}
+	defer cfRelease(menu)
+	items := axCopy(menu, "AXChildren")
+	if items == 0 {
+		return -1
+	}
+	defer cfRelease(items)
+	for i, sibling := range cfArray(items) {
+		if cfEqual(sibling, item) {
+			return i
+		}
+	}
+	return -1
 }
 
 func (e *axElements) Focused() (Element, error) {
@@ -490,6 +637,13 @@ func (e *axElements) Focused() (Element, error) {
 	})
 }
 
+// windowRole reports an Accessibility role that is a window of its own. A
+// sheet is one, though its parent is the window it is attached to: it is
+// the window in front while it is open, and its elements belong to it.
+func windowRole(role string) bool {
+	return role == "AXWindow" || role == "AXSheet"
+}
+
 // place describes an element with its window and its path down from it.
 func (e *axElements) place(ref uintptr) (Element, error) {
 	var pool []uintptr
@@ -498,7 +652,7 @@ func (e *axElements) place(ref uintptr) (Element, error) {
 	if err != nil {
 		return Element{}, err
 	}
-	if n.role == "AXWindow" {
+	if windowRole(n.role) {
 		var pid int32
 		_ = axUIElementGetPid(ref, &pid)
 		top, err := e.asWindow(cfRetain(ref), pid)
@@ -525,15 +679,15 @@ func (e *axElements) place(ref uintptr) (Element, error) {
 		if err != nil {
 			return Element{}, err
 		}
-		if depth == 0 {
-			parentRole = parentNode.role
-		}
-		step, err := e.stepOf(parentNode, current, currentNode, &pool)
+		below, holder, err := e.stepsBelow(parentNode, current, currentNode, &pool)
 		if err != nil {
 			return Element{}, err
 		}
-		steps = append(steps, step)
-		if parentNode.role == "AXWindow" {
+		if depth == 0 {
+			parentRole = holder
+		}
+		steps = append(steps, below...)
+		if windowRole(parentNode.role) {
 			title = e.element(parentNode, "").Name
 			break
 		}
@@ -546,6 +700,52 @@ func (e *axElements) place(ref uintptr) (Element, error) {
 	found := e.element(n, parentRole)
 	found.Path, found.Window = steps, title
 	return found, nil
+}
+
+// stepsBelow describes a child's place below its parent: the steps from the
+// parent down to it, the child's own first, and the role of the element
+// that holds it. Electron names the window as its web area's parent, though
+// the window holds the web area through groups of its own; a child that is
+// not among its parent's children is looked for further down, reading up to
+// skippedLimit elements.
+func (e *axElements) stepsBelow(parent axNode, child uintptr, childNode axNode, pool *[]uintptr) ([]PathStep, string, error) {
+	step, notAmong := e.stepOf(parent, child, childNode, pool)
+	if notAmong == nil {
+		return []PathStep{step}, parent.role, nil
+	}
+	// level is an element read on the way down, with the index of the
+	// level holding it; the parent holds the first levels.
+	type level struct {
+		ref  uintptr
+		node axNode
+		up   int
+	}
+	levels := []level{{node: parent, up: -1}}
+	for next := 0; next < len(levels); next++ {
+		holder := levels[next]
+		for _, ref := range holder.node.children {
+			if !cfEqual(ref, child) {
+				if len(levels) <= skippedLimit {
+					if node, err := e.read(ref, pool); err == nil {
+						levels = append(levels, level{ref: ref, node: node, up: next})
+					}
+				}
+				continue
+			}
+			var steps []PathStep
+			below, belowNode := child, childNode
+			for at := next; at >= 0; at = levels[at].up {
+				step, err := e.stepOf(levels[at].node, below, belowNode, pool)
+				if err != nil {
+					return nil, "", err
+				}
+				steps = append(steps, step)
+				below, belowNode = levels[at].ref, levels[at].node
+			}
+			return steps, holder.node.role, nil
+		}
+	}
+	return nil, "", notAmong
 }
 
 // stepOf describes a child's place among its parent's children: its role,
@@ -688,6 +888,11 @@ func (e *axElements) Focus(target Element) error {
 		}
 		defer cfRelease(ref)
 		e.bringForward(ref)
+		// An element that has the focus may refuse to be given it again,
+		// as a combo box being edited does.
+		if focused, ok := axBool(ref, "AXFocused"); ok && focused {
+			return struct{}{}, nil
+		}
 		if !axSettable(ref, "AXFocused") {
 			return struct{}{}, errors.New("the element cannot take the keyboard focus")
 		}
@@ -736,6 +941,13 @@ func perform(ref uintptr, pattern Pattern, value string) error {
 	actions := axActions(ref)
 	switch pattern {
 	case PatternInvoke, PatternToggle:
+		if menu, popup := popupOf(ref); menu != 0 {
+			defer cfRelease(menu)
+			defer cfRelease(popup)
+			if chosen, err := chooseOption(ref, menu, popup); chosen {
+				return err
+			}
+		}
 		if !slices.Contains(actions, "AXPress") {
 			return ErrNoPattern
 		}
@@ -749,13 +961,30 @@ func perform(ref uintptr, pattern Pattern, value string) error {
 		}
 		return act(ref, "AXPress")
 	case PatternExpand:
+		// An element already open stays open: pressing an AppKit pop-up
+		// button again closes its menu.
+		if axOpen(ref) {
+			return nil
+		}
+		// AXShowMenu opens a context menu, not the element's options: an
+		// AppKit combo box's text menu, or the page's on Chromium's list
+		// box. A pop-up button opens its menu when pressed, and a recent
+		// Chromium offers no press, so such a box is opened on the screen.
+		// A combo box that cannot be told to open is opened by its button.
+		role := axString(ref, "AXRole")
+		if role == "AXPopUpButton" {
+			if !slices.Contains(actions, "AXPress") {
+				return ErrNoPattern
+			}
+			return act(ref, "AXPress")
+		}
 		switch {
-		case slices.Contains(actions, "AXShowMenu"):
-			return act(ref, "AXShowMenu")
 		case axSettable(ref, "AXExpanded"):
 			return axSet(ref, "AXExpanded", cfBooleanTrue)
 		case slices.Contains(actions, "AXPress"):
 			return act(ref, "AXPress")
+		case role == "AXComboBox":
+			return pressButtonIn(ref)
 		}
 		return errLeaf
 	case PatternSetValue:
@@ -778,6 +1007,181 @@ func perform(ref uintptr, pattern Pattern, value string) error {
 	}
 }
 
+// axOpen reports whether an element shows what it opens. A combo box and
+// Chromium's list box say so; an AppKit pop-up button holds its menu only
+// while the menu is open.
+func axOpen(ref uintptr) bool {
+	if expanded, ok := axBool(ref, "AXExpanded"); ok {
+		return expanded
+	}
+	if axString(ref, "AXRole") != "AXPopUpButton" {
+		return false
+	}
+	children := axCopy(ref, "AXChildren")
+	if children == 0 {
+		return false
+	}
+	defer cfRelease(children)
+	return slices.ContainsFunc(cfArray(children), func(child uintptr) bool { return axString(child, "AXRole") == "AXMenu" })
+}
+
+// pressButtonIn presses the button an element holds, such as a combo box's
+// button that opens its list.
+func pressButtonIn(ref uintptr) error {
+	children := axCopy(ref, "AXChildren")
+	if children == 0 {
+		return ErrNoPattern
+	}
+	defer cfRelease(children)
+	for _, child := range cfArray(children) {
+		if axString(child, "AXRole") == "AXButton" && slices.Contains(axActions(child), "AXPress") {
+			return act(child, "AXPress")
+		}
+	}
+	return ErrNoPattern
+}
+
+// chooseOption chooses an option of a Chromium list box's open menu with
+// the keyboard, as a person would: up to the first item, down to the
+// option, then Return. Chromium takes no press on an option through
+// Accessibility, or keeps the menu open after one. It reports false, doing
+// nothing, for a menu that does not have the keyboard focus, such as
+// AppKit's, whose items close it when pressed. The button showing the
+// option afterwards confirms the choice.
+func chooseOption(option, menu, popup uintptr) (bool, error) {
+	var pid int32
+	if axUIElementGetPid(option, &pid) != axErrorSuccess || !menuHasFocus(pid, menu) {
+		return false, nil
+	}
+	items := axCopy(menu, "AXChildren")
+	if items == 0 {
+		return true, ErrNotFound
+	}
+	// The arrow keys pass over disabled items, so only enabled ones count.
+	position, count := -1, 0
+	for _, item := range cfArray(items) {
+		if enabled, ok := axBool(item, "AXEnabled"); ok && !enabled {
+			continue
+		}
+		if cfEqual(item, option) {
+			position = count
+		}
+		count++
+	}
+	cfRelease(items)
+	if position < 0 {
+		return true, ErrNotFound
+	}
+	want := NormalizeText(itemText(option))
+	keys := slices.Concat(
+		slices.Repeat([]uint16{namedKeyCodes[KeyUp]}, count),
+		slices.Repeat([]uint16{namedKeyCodes[KeyDown]}, position),
+		[]uint16{namedKeyCodes[KeyEnter]},
+	)
+	for _, code := range keys {
+		for _, down := range []bool{true, false} {
+			event := cgEventCreateKeyboardEvent(0, code, down)
+			if event == 0 {
+				return true, errors.New("create a key event")
+			}
+			cgEventPostToPid(pid, event)
+			cfRelease(event)
+		}
+	}
+	// A page that renders the box again on the change replaces it, and the
+	// one chosen on is gone; only a box still there can show another option.
+	deadline := time.Now().Add(menuCloseWait)
+	for {
+		open := menuHasFocus(pid, menu)
+		shown := axValueText(popup)
+		if !open && (axGone(popup) || NormalizeText(shown) == want) {
+			return true, nil
+		}
+		if !time.Now().Before(deadline) {
+			if open {
+				return true, errors.New("the menu stayed open after its option was chosen")
+			}
+			return true, fmt.Errorf("the list box shows %q, not the option chosen, %q", shown, want)
+		}
+		time.Sleep(menuClosePoll)
+	}
+}
+
+// axGone reports an element its application has destroyed, as a page does
+// with a list box it builds again. A read that fails for another reason
+// does not count.
+func axGone(element uintptr) bool {
+	var value uintptr
+	code := axUIElementCopyAttributeValue(element, cfName("AXRole"), &value)
+	if code == axErrorSuccess {
+		cfRelease(value)
+	}
+	return code == axErrorInvalidUIElement
+}
+
+// itemText is what a menu item shows: its title, or, for an option of
+// Chromium's list box, its value.
+func itemText(item uintptr) string {
+	if title := axString(item, "AXTitle"); title != "" {
+		return title
+	}
+	return axValueText(item)
+}
+
+// axValueText reads an element's value as text, such as the option a
+// pop-up button shows.
+func axValueText(ref uintptr) string {
+	value := axCopy(ref, "AXValue")
+	if value == 0 {
+		return ""
+	}
+	defer cfRelease(value)
+	return valueText(value)
+}
+
+// popupOf returns the menu an option of a pop-up button sits in and the
+// button, or zeros for an element that is not one. The caller releases
+// both.
+func popupOf(option uintptr) (menu, popup uintptr) {
+	if axString(option, "AXRole") != "AXMenuItem" {
+		return 0, 0
+	}
+	menu = axCopy(option, "AXParent")
+	if menu == 0 {
+		return 0, 0
+	}
+	popup = axCopy(menu, "AXParent")
+	if axString(menu, "AXRole") == "AXMenu" && popup != 0 && axString(popup, "AXRole") == "AXPopUpButton" {
+		return menu, popup
+	}
+	if popup != 0 {
+		cfRelease(popup)
+	}
+	cfRelease(menu)
+	return 0, 0
+}
+
+// menuHasFocus reports whether an application's keyboard focus is on an
+// item of a menu, which it is while the menu is open.
+func menuHasFocus(pid int32, menu uintptr) bool {
+	app := axUIElementCreateApplication(pid)
+	if app == 0 {
+		return false
+	}
+	defer cfRelease(app)
+	focused := axCopy(app, "AXFocusedUIElement")
+	if focused == 0 {
+		return false
+	}
+	defer cfRelease(focused)
+	parent := axCopy(focused, "AXParent")
+	if parent == 0 {
+		return false
+	}
+	defer cfRelease(parent)
+	return cfEqual(parent, menu)
+}
+
 // act performs an action of an element. An application that runs the
 // action's handler before it answers, such as one that opens a dialog there,
 // holds the request past the messaging timeout; the action may still take
@@ -798,9 +1202,11 @@ func act(ref uintptr, action string) error {
 }
 
 // locate finds an element again, under its centre first and then by its
-// path in the front window. The caller releases what it returns.
+// path in the front window. In a window the reader is scoped to it goes by
+// the path alone, since another window may cover the centre. The caller
+// releases what it returns.
 func (e *axElements) locate(target Element) (uintptr, error) {
-	if !target.Bounds.Empty() {
+	if e.scope == nil && !target.Bounds.Empty() {
 		centre := target.Bounds.Min.Add(target.Bounds.Size().Div(2))
 		if ref, err := e.elementAt(centre); err == nil {
 			var pool []uintptr
@@ -818,7 +1224,7 @@ func (e *axElements) locate(target Element) (uintptr, error) {
 	if len(target.Path) == 0 {
 		return 0, fmt.Errorf("%w: the element is not where it was", ErrNotFound)
 	}
-	top, err := e.frontWindow()
+	top, err := e.top()
 	if err != nil {
 		return 0, err
 	}
@@ -852,7 +1258,7 @@ func (e *axElements) parentRole(ref uintptr) string {
 // read is a miss.
 func (e *axElements) Rows(ctx context.Context, container Selector, columns []string, maxRows int) ([][]string, error) {
 	return with(e, func() ([][]string, error) {
-		top, err := e.frontWindow()
+		top, err := e.top()
 		if err != nil {
 			return nil, err
 		}

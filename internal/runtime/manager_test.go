@@ -9,12 +9,15 @@ import (
 	"errors"
 	"net/http"
 	"os"
+	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 
+	"github.com/dagucloud/dagu/v2/internal/cmn/config"
 	"github.com/dagucloud/dagu/v2/internal/cmn/procutil"
 	"github.com/dagucloud/dagu/v2/internal/cmn/sock"
 	"github.com/dagucloud/dagu/v2/internal/cmn/stringutil"
@@ -47,7 +50,7 @@ func TestManager(t *testing.T) {
 		stopSocket := startStatusSocketServer(
 			t,
 			ctx,
-			procctrl.DAGSocketAddr(ir.NewDAGRunRef(dag.Name, dagRunID)),
+			procctrl.DAGSocketAddr(th.Config.Paths.DataDir, ir.NewDAGRunRef(dag.Name, dagRunID)),
 			status,
 		)
 
@@ -79,7 +82,7 @@ func TestManager(t *testing.T) {
 		stopSocket := startStatusSocketServer(
 			t,
 			ctx,
-			procctrl.DAGSocketAddr(ir.NewDAGRunRef(dag.Name, dagRunID)),
+			procctrl.DAGSocketAddr(th.Config.Paths.DataDir, ir.NewDAGRunRef(dag.Name, dagRunID)),
 			liveStatus,
 		)
 		defer stopSocket()
@@ -90,6 +93,9 @@ func TestManager(t *testing.T) {
 		require.Equal(t, ir.Waiting, latest.Status)
 		require.Equal(t, attempt.ID(), latest.AttemptID)
 	})
+	// A run of this install that an earlier version started listens at an
+	// address that names no data directory, and stays reachable after an
+	// upgrade: its stored Running status leads the lookup there.
 	t.Run("GetCurrentStatusFallsBackToLegacyRootSocket", func(t *testing.T) {
 		dag := th.DAG(t, `steps:
   - name: "1"
@@ -97,16 +103,98 @@ func TestManager(t *testing.T) {
 `)
 		ctx := th.Context
 		dagRunID := uuid.Must(uuid.NewV7()).String()
-		legacyStatus := testNewStatus(dag.DAG, dagRunID, ir.Waiting, ir.NodeWaiting)
-		legacyStatus.Error = "legacy"
-		stopSocket := startStatusSocketServer(t, ctx, sock.Addr(dag.Location, dagRunID), legacyStatus)
+		createLiveRootAttempt(t, th, dag.DAG, dagRunID)
+		for _, addr := range []string{sock.LegacyAddr(dag.Name, dagRunID), sock.LegacyAddr(dag.Location, dagRunID)} {
+			legacyStatus := testNewStatus(dag.DAG, dagRunID, ir.Running, ir.NodeRunning)
+			legacyStatus.Error = "legacy " + addr
+			stopSocket := startStatusSocketServer(t, ctx, addr, legacyStatus)
+
+			current, err := th.DAGRunMgr.GetCurrentStatus(ctx, dag.DAG, dagRunID)
+			running := th.DAGRunMgr.IsRunning(ctx, dag.DAG, dagRunID)
+			stopSocket()
+
+			require.NoError(t, err, addr)
+			require.Equal(t, "legacy "+addr, current.Error)
+			require.True(t, running, addr)
+		}
+	})
+	// Another install on the host, on an earlier version, can run a DAG of
+	// the same name under the same run ID at an address that names no data
+	// directory. Without a run of its own, this install does not take that
+	// run for its own.
+	t.Run("LegacySocketOfAnotherInstallIsIgnored", func(t *testing.T) {
+		dag := th.DAG(t, `steps:
+  - name: "1"
+    run: "exit 0"
+`)
+		ctx := th.Context
+		dagRunID := uuid.Must(uuid.NewV7()).String()
+		otherStatus := testNewStatus(dag.DAG, dagRunID, ir.Running, ir.NodeRunning)
+		otherStatus.Error = "other install"
+		stopSocket := startStatusSocketServer(t, ctx, sock.LegacyAddr(dag.Name, dagRunID), otherStatus)
 		defer stopSocket()
 
-		current, err := th.DAGRunMgr.GetCurrentStatus(ctx, dag.DAG, dagRunID)
+		require.False(t, th.DAGRunMgr.IsRunning(ctx, dag.DAG, dagRunID))
+		_, err := th.DAGRunMgr.GetCurrentStatus(ctx, dag.DAG, dagRunID)
+		require.Error(t, err)
+	})
+	// Two installs on one host run a DAG of the same name under the same run ID,
+	// as a service DAG does on its first run: neither reaches the other's run.
+	t.Run("GetCurrentStatusReachesOnlyItsInstallSocket", func(t *testing.T) {
+		dag := th.DAG(t, `steps:
+  - name: "1"
+    run: "exit 0"
+`)
+		ctx := th.Context
+		dagRunID := uuid.Must(uuid.NewV7()).String()
+		otherConfig := *th.Config
+		otherConfig.Paths.DataDir = filepath.Join(t.TempDir(), "data")
+		other := runtime.NewManager(th.DAGRunRepository, th.ProcRepository, &otherConfig)
+		otherStatus := testNewStatus(dag.DAG, dagRunID, ir.Waiting, ir.NodeWaiting)
+		otherStatus.Error = "other install"
+		stopSocket := startStatusSocketServer(t, ctx,
+			procctrl.DAGSocketAddr(otherConfig.Paths.DataDir, ir.NewDAGRunRef(dag.Name, dagRunID)), otherStatus)
+		defer stopSocket()
 
+		current, err := other.GetCurrentStatus(ctx, dag.DAG, dagRunID)
 		require.NoError(t, err)
-		require.Equal(t, ir.Waiting, current.Status)
-		require.Equal(t, "legacy", current.Error)
+		require.Equal(t, "other install", current.Error)
+
+		_, err = th.DAGRunMgr.GetCurrentStatus(ctx, dag.DAG, dagRunID)
+		require.Error(t, err, "a Manager does not reach the run of another install")
+		require.False(t, th.DAGRunMgr.IsRunning(ctx, dag.DAG, dagRunID))
+	})
+	t.Run("GetCurrentStatusReachesOnlyItsProjectSocket", func(t *testing.T) {
+		// Runs of DAGs of one name in two projects, which share a slot seed
+		// and so a run ID, listen on two addresses.
+		dag := th.DAG(t, `steps:
+  - name: "1"
+    run: "exit 0"
+`)
+		ctx := th.Context
+		dagRunID := uuid.Must(uuid.NewV7()).String()
+		weather := runtime.NewManager(th.DAGRunRepository, th.ProcRepository, th.Config,
+			runtime.WithManagerProject("weather"))
+		weatherStatus := testNewStatus(dag.DAG, dagRunID, ir.Waiting, ir.NodeWaiting)
+		weatherStatus.Error = "weather"
+		stopSocket := startStatusSocketServer(t, ctx,
+			procctrl.ProjectDAGSocketAddr(th.Config.Paths.DataDir, "weather", ir.NewDAGRunRef(dag.Name, dagRunID)), weatherStatus)
+		defer stopSocket()
+
+		current, err := weather.GetCurrentStatus(ctx, dag.DAG, dagRunID)
+		require.NoError(t, err)
+		require.Equal(t, "weather", current.Error)
+
+		_, err = th.DAGRunMgr.GetCurrentStatus(ctx, dag.DAG, dagRunID)
+		require.Error(t, err, "the default project's Manager does not reach the run of another project")
+
+		// The address of an older version belongs to the default project.
+		stopSocket()
+		legacyStatus := testNewStatus(dag.DAG, dagRunID, ir.Waiting, ir.NodeWaiting)
+		stopLegacy := startStatusSocketServer(t, ctx, sock.LegacyAddr(dag.Location, dagRunID), legacyStatus)
+		defer stopLegacy()
+		_, err = weather.GetCurrentStatus(ctx, dag.DAG, dagRunID)
+		require.Error(t, err, "another project's Manager does not reach the default project's run")
 	})
 	t.Run("GetCurrentStatusSkipsStaleCanonicalSocket", func(t *testing.T) {
 		dag := th.DAG(t, `steps:
@@ -115,13 +203,15 @@ func TestManager(t *testing.T) {
 `)
 		ctx := th.Context
 		dagRunID := uuid.Must(uuid.NewV7()).String()
-		canonicalAddr := procctrl.DAGSocketAddr(ir.NewDAGRunRef(dag.Name, dagRunID))
+		// An earlier version of this install started the run.
+		createLiveRootAttempt(t, th, dag.DAG, dagRunID)
+		canonicalAddr := procctrl.DAGSocketAddr(th.Config.Paths.DataDir, ir.NewDAGRunRef(dag.Name, dagRunID))
 		require.NoError(t, os.WriteFile(canonicalAddr, nil, 0o600))
 		t.Cleanup(func() { _ = os.Remove(canonicalAddr) })
 
 		legacyStatus := testNewStatus(dag.DAG, dagRunID, ir.Waiting, ir.NodeWaiting)
 		legacyStatus.Error = "legacy"
-		stopSocket := startStatusSocketServer(t, ctx, sock.Addr(dag.Location, dagRunID), legacyStatus)
+		stopSocket := startStatusSocketServer(t, ctx, sock.LegacyAddr(dag.Location, dagRunID), legacyStatus)
 		defer stopSocket()
 
 		current, err := th.DAGRunMgr.GetCurrentStatus(ctx, dag.DAG, dagRunID)
@@ -144,11 +234,11 @@ func TestManager(t *testing.T) {
 		stopCanonical := startStatusSocketServer(
 			t,
 			ctx,
-			procctrl.DAGSocketAddr(ir.NewDAGRunRef(dag.Name, dagRunID)),
+			procctrl.DAGSocketAddr(th.Config.Paths.DataDir, ir.NewDAGRunRef(dag.Name, dagRunID)),
 			canonicalStatus,
 		)
 		defer stopCanonical()
-		stopLegacy := startStatusSocketServer(t, ctx, sock.Addr(dag.Location, dagRunID), legacyStatus)
+		stopLegacy := startStatusSocketServer(t, ctx, sock.LegacyAddr(dag.Location, dagRunID), legacyStatus)
 		defer stopLegacy()
 
 		current, err := th.DAGRunMgr.GetCurrentStatus(ctx, dag.DAG, dagRunID)
@@ -188,11 +278,11 @@ func TestManager(t *testing.T) {
 				stopCanonical := startSocketServer(
 					t,
 					ctx,
-					procctrl.DAGSocketAddr(ir.NewDAGRunRef(dag.Name, dagRunID)),
+					procctrl.DAGSocketAddr(th.Config.Paths.DataDir, ir.NewDAGRunRef(dag.Name, dagRunID)),
 					tc.handler,
 				)
 				defer stopCanonical()
-				stopLegacy := startStatusSocketServer(t, ctx, sock.Addr(dag.Location, dagRunID), legacyStatus)
+				stopLegacy := startStatusSocketServer(t, ctx, sock.LegacyAddr(dag.Location, dagRunID), legacyStatus)
 				defer stopLegacy()
 
 				require.False(t, mgr.IsRunning(ctx, dag.DAG, dagRunID))
@@ -212,7 +302,7 @@ func TestManager(t *testing.T) {
 		stopSocket := startSocketServer(
 			t,
 			ctx,
-			procctrl.DAGSocketAddr(ir.NewDAGRunRef(dag.Name, dagRunID)),
+			procctrl.DAGSocketAddr(th.Config.Paths.DataDir, ir.NewDAGRunRef(dag.Name, dagRunID)),
 			func(w http.ResponseWriter, r *http.Request) {
 				if r.Method != http.MethodPost || r.URL.Path != "/stop" {
 					w.WriteHeader(http.StatusNotFound)
@@ -239,6 +329,70 @@ func TestManager(t *testing.T) {
 		require.NoError(t, err)
 		require.True(t, aborting)
 	})
+	t.Run("StopEndsWaitingRunAsAborted", func(t *testing.T) {
+		dag := th.DAG(t, `steps:
+  - name: "1"
+    run: "exit 0"
+`)
+		ctx := th.Context
+		dagRunID := uuid.Must(uuid.NewV7()).String()
+		attempt := createWaitingRootAttempt(t, th, dag.DAG, dagRunID)
+
+		require.NoError(t, th.DAGRunMgr.Stop(ctx, dag.DAG, dagRunID))
+
+		status, err := attempt.ReadStatus(ctx)
+		require.NoError(t, err)
+		require.Equal(t, ir.Aborted, status.Status)
+		require.Equal(t, ir.NodeAborted, status.Nodes[0].Status)
+		// The cancel request marks the stop as an operator's.
+		aborting, err := attempt.IsAborting(ctx)
+		require.NoError(t, err)
+		require.True(t, aborting)
+	})
+	// The process that recorded the checkpoint may still be exiting; its last
+	// status write must land before the stop, or it would replace the stop.
+	t.Run("StopWaitsForWaitingCheckpointProcessToExit", func(t *testing.T) {
+		dag := th.DAG(t, `steps:
+  - name: "1"
+    run: "exit 0"
+`)
+		ctx := th.Context
+		dagRunID := uuid.Must(uuid.NewV7()).String()
+		attempt := createWaitingRootAttempt(t, th, dag.DAG, dagRunID)
+		procs := newCheckpointProcesses()
+		mgr := runtime.NewManager(th.DAGRunRepository, procs, th.Config)
+
+		// A stop that never checks liveness fails here instead of hanging.
+		waitCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
+		statusWhileAlive := make(chan ir.Status, 1)
+		go func() {
+			select {
+			case <-procs.observedAlive:
+			case <-waitCtx.Done():
+				return
+			}
+			status, err := attempt.ReadStatus(ctx)
+			if err != nil {
+				statusWhileAlive <- ir.NotStarted
+			} else {
+				statusWhileAlive <- status.Status
+			}
+			close(procs.released)
+		}()
+
+		require.NoError(t, mgr.Stop(ctx, dag.DAG, dagRunID))
+		select {
+		case status := <-statusWhileAlive:
+			require.Equal(t, ir.Waiting, status)
+		case <-waitCtx.Done():
+			require.FailNow(t, "stop did not check whether the checkpoint process was alive")
+		}
+
+		status, err := attempt.ReadStatus(ctx)
+		require.NoError(t, err)
+		require.Equal(t, ir.Aborted, status.Status)
+	})
 	t.Run("StopFallsBackToLegacyRootSocket", func(t *testing.T) {
 		dag := th.DAG(t, `steps:
   - name: "1"
@@ -248,7 +402,7 @@ func TestManager(t *testing.T) {
 		dagRunID := uuid.Must(uuid.NewV7()).String()
 		attempt := createLiveRootAttempt(t, th, dag.DAG, dagRunID)
 		stopRequested := make(chan struct{}, 1)
-		stopSocket := startSocketServer(t, ctx, sock.Addr(dag.Location, dagRunID), func(w http.ResponseWriter, r *http.Request) {
+		stopSocket := startSocketServer(t, ctx, sock.LegacyAddr(dag.Location, dagRunID), func(w http.ResponseWriter, r *http.Request) {
 			if r.Method != http.MethodPost || r.URL.Path != "/stop" {
 				w.WriteHeader(http.StatusNotFound)
 				return
@@ -269,7 +423,10 @@ func TestManager(t *testing.T) {
 		require.NoError(t, err)
 		require.True(t, aborting)
 	})
-	t.Run("StopContinuesToLegacySocketAfterCanonicalHTTPError", func(t *testing.T) {
+	// An address of an earlier version names no data directory, so another
+	// install can listen there: a stop goes to it only when this install's
+	// own address is missing.
+	t.Run("StopSkipsLegacySocketWhileOwnSocketExists", func(t *testing.T) {
 		dag := th.DAG(t, `steps:
   - name: "1"
     run: "exit 0"
@@ -283,14 +440,14 @@ func TestManager(t *testing.T) {
 		stopCanonical := startSocketServer(
 			t,
 			ctx,
-			procctrl.DAGSocketAddr(ir.NewDAGRunRef(dag.Name, dagRunID)),
+			procctrl.DAGSocketAddr(th.Config.Paths.DataDir, ir.NewDAGRunRef(dag.Name, dagRunID)),
 			func(w http.ResponseWriter, _ *http.Request) {
 				canonicalRequested <- struct{}{}
 				w.WriteHeader(http.StatusInternalServerError)
 			},
 		)
 		defer stopCanonical()
-		stopLegacy := startSocketServer(t, ctx, sock.Addr(dag.Location, dagRunID), func(w http.ResponseWriter, _ *http.Request) {
+		stopLegacy := startSocketServer(t, ctx, sock.LegacyAddr(dag.Name, dagRunID), func(w http.ResponseWriter, _ *http.Request) {
 			legacyRequested <- struct{}{}
 			w.WriteHeader(http.StatusOK)
 		})
@@ -303,6 +460,29 @@ func TestManager(t *testing.T) {
 		case <-time.After(5 * time.Second):
 			require.FailNow(t, "canonical socket stop request was not received")
 		}
+		select {
+		case <-legacyRequested:
+			require.FailNow(t, "the stop reached the address of an earlier version")
+		default:
+		}
+	})
+	t.Run("StopFallsBackToLegacySocketWithoutOwnSocket", func(t *testing.T) {
+		dag := th.DAG(t, `steps:
+  - name: "1"
+    run: "exit 0"
+`)
+		ctx := th.Context
+		dagRunID := uuid.Must(uuid.NewV7()).String()
+		createLiveRootAttempt(t, th, dag.DAG, dagRunID)
+		legacyRequested := make(chan struct{}, 1)
+		stopLegacy := startSocketServer(t, ctx, sock.LegacyAddr(dag.Name, dagRunID), func(w http.ResponseWriter, _ *http.Request) {
+			legacyRequested <- struct{}{}
+			w.WriteHeader(http.StatusOK)
+		})
+		defer stopLegacy()
+
+		require.NoError(t, th.DAGRunMgr.Stop(ctx, dag.DAG, dagRunID))
+
 		select {
 		case <-legacyRequested:
 		case <-time.After(5 * time.Second):
@@ -589,7 +769,7 @@ steps:
 		require.NoError(t, att.Write(ctx, runningStatus))
 		require.NoError(t, att.Close(ctx))
 
-		stopSocket := startStatusSocketServer(t, ctx, procctrl.DAGSocketAddr(ir.NewDAGRunRef(dag.Name, dagRunID)), ir.NewStatusBuilder(dag.DAG).Create(
+		stopSocket := startStatusSocketServer(t, ctx, procctrl.DAGSocketAddr(th.Config.Paths.DataDir, ir.NewDAGRunRef(dag.Name, dagRunID)), ir.NewStatusBuilder(dag.DAG).Create(
 			dagRunID, ir.Running, 0, time.Now(),
 		))
 		defer stopSocket()
@@ -763,6 +943,34 @@ steps:
 		require.Equal(t, "original-group", processes.attemptGroup)
 		attempt.AssertExpectations(t)
 	})
+	t.Run("GetSavedStatusKeepsRunThatStartsWaitingDuringTheRead", func(t *testing.T) {
+		// The run process writes Waiting and exits after its status is read as
+		// Running. A run parked for input has no process, so it is not stale.
+		ctx := th.Context
+		ref := ir.NewDAGRunRef("parked-dag", uuid.Must(uuid.NewV7()).String())
+		dag := &ir.DAG{Name: ref.Name}
+		running := testNewStatus(dag, ref.ID, ir.Running, ir.NodeRunning)
+		staleAt := time.Now().Add(-3 * time.Second)
+		running.StartedAt = stringutil.FormatTime(staleAt)
+		running.CreatedAt = staleAt.UnixMilli()
+		waiting := testNewStatus(dag, ref.ID, ir.Waiting, ir.NodeWaiting)
+
+		attempt := new(testutil.MockAttempt)
+		attempt.Test(t)
+		attempt.On("ReadStatus", ctx).Return(&running, nil).Once()
+		attempt.On("ReadDAG", ctx).Return(dag, nil).Once()
+		attempt.On("ReadStatus", ctx).Return(&waiting, nil).Once()
+		store := &managerDAGRunStore{rootAttempt: attempt}
+		repository := persis.NewDAGRunRepository(store, nil, persis.DAGRunRepositoryOptions{})
+		mgr := runtime.NewManager(repository, &managerProcessRepository{}, th.Config)
+
+		saved, err := mgr.GetSavedStatus(ctx, ref)
+
+		require.NoError(t, err)
+		require.Equal(t, ir.Waiting, saved.Status)
+		require.Equal(t, ir.NodeWaiting, saved.Nodes[0].Status)
+		attempt.AssertExpectations(t)
+	})
 	t.Run("GetLatestStatusKeepsFreshRunDuringStartupGrace", func(t *testing.T) {
 		dag := th.DAG(t, `steps:
   - name: "1"
@@ -882,7 +1090,7 @@ steps:
 		runningStatus.WorkerID = "worker-1"
 		require.NoError(t, att.Write(ctx, runningStatus))
 		require.NoError(t, att.Close(ctx))
-		stopSocket := startStatusSocketServer(t, ctx, procctrl.DAGSocketAddr(ir.NewDAGRunRef(dag.Name, dagRunID)), ir.NewStatusBuilder(dag.DAG).Create(
+		stopSocket := startStatusSocketServer(t, ctx, procctrl.DAGSocketAddr(th.Config.Paths.DataDir, ir.NewDAGRunRef(dag.Name, dagRunID)), ir.NewStatusBuilder(dag.DAG).Create(
 			dagRunID, ir.Failed, 0, time.Now(),
 		))
 		defer stopSocket()
@@ -912,7 +1120,7 @@ steps:
 		runningStatus.WorkerID = "worker-1"
 		require.NoError(t, att.Write(ctx, runningStatus))
 		require.NoError(t, att.Close(ctx))
-		stopSocket := startStatusSocketServer(t, ctx, procctrl.DAGSocketAddr(ir.NewDAGRunRef(dag.Name, dagRunID)), ir.NewStatusBuilder(dag.DAG).Create(
+		stopSocket := startStatusSocketServer(t, ctx, procctrl.DAGSocketAddr(th.Config.Paths.DataDir, ir.NewDAGRunRef(dag.Name, dagRunID)), ir.NewStatusBuilder(dag.DAG).Create(
 			dagRunID, ir.Failed, 0, time.Now(),
 		))
 		defer stopSocket()
@@ -1151,6 +1359,57 @@ func createLiveRootAttempt(t *testing.T, th test.Helper, dag *ir.DAG, dagRunID s
 	return attempt
 }
 
+// checkpointProcesses reports every attempt alive until released, and signals
+// the first liveness check that saw an attempt alive.
+type checkpointProcesses struct {
+	observedAlive chan struct{}
+	released      chan struct{}
+	observe       sync.Once
+}
+
+func newCheckpointProcesses() *checkpointProcesses {
+	return &checkpointProcesses{observedAlive: make(chan struct{}), released: make(chan struct{})}
+}
+
+func (p *checkpointProcesses) IsAttemptAlive(context.Context, string, ir.DAGRunRef, string) (bool, error) {
+	select {
+	case <-p.released:
+		return false, nil
+	default:
+	}
+	p.observe.Do(func() { close(p.observedAlive) })
+	return true, nil
+}
+
+func (p *checkpointProcesses) IsRunAlive(context.Context, string, ir.DAGRunRef) (bool, error) {
+	return false, nil
+}
+
+func (p *checkpointProcesses) ListAlive(context.Context, string) ([]ir.DAGRunRef, error) {
+	return nil, nil
+}
+
+func (p *checkpointProcesses) FreshEntriesByDAGName(context.Context, string, string) ([]procctrl.ProcEntry, error) {
+	return nil, nil
+}
+
+// createWaitingRootAttempt records a root run whose process reached a waiting
+// checkpoint and exited.
+func createWaitingRootAttempt(t *testing.T, th test.Helper, dag *ir.DAG, dagRunID string) dagrun.Attempt {
+	t.Helper()
+
+	ctx := th.Context
+	attempt, err := th.DAGRunRepository.CreateAttempt(ctx, dag, time.Now(), dagRunID, persis.DAGRunCreateAttemptOptions{})
+	require.NoError(t, err)
+	require.NoError(t, attempt.Open(ctx))
+	status := testNewStatus(dag, dagRunID, ir.Waiting, ir.NodeWaiting)
+	status.AttemptID = attempt.ID()
+	status.FinishedAt = stringutil.FormatTime(time.Now())
+	require.NoError(t, attempt.Write(ctx, status))
+	require.NoError(t, attempt.Close(ctx))
+	return attempt
+}
+
 // startStatusSocketServer serves a fixed status over the requested socket.
 func startStatusSocketServer(t *testing.T, ctx context.Context, addr string, status ir.DAGRunStatus) func() {
 	t.Helper()
@@ -1199,6 +1458,141 @@ func (r *managerProcessRepository) IsAttemptAlive(_ context.Context, group strin
 	return r.attemptAlive, nil
 }
 
-func (*managerProcessRepository) LatestFreshEntryByDAGName(context.Context, string, string) (*procctrl.ProcEntry, error) {
+func (*managerProcessRepository) FreshEntriesByDAGName(context.Context, string, string) ([]procctrl.ProcEntry, error) {
 	return nil, nil
+}
+
+// With latest_status_today, the usual lookup ignores a run of an earlier day,
+// and a DAG that ran yesterday looks as if it never ran. The restart scanner
+// needs the latest run whatever its day.
+func TestManagerAllHistoryFindsTheLatestRunOfAnEarlierDay(t *testing.T) {
+	th := test.Setup(t, test.WithStatusPersistence(), test.WithConfigMutator(func(cfg *config.Config) {
+		cfg.Server.LatestStatusToday = true
+	}))
+	dag := th.DAG(t, "steps:\n  - name: one\n    command: echo one\n")
+	ctx := th.Context
+
+	attempt, err := th.DAGRunRepository.CreateAttempt(ctx, dag.DAG, time.Now().Add(-48*time.Hour), "run-old", persis.DAGRunCreateAttemptOptions{})
+	require.NoError(t, err)
+	require.NoError(t, attempt.Open(ctx))
+	status := ir.InitialStatus(dag.DAG)
+	status.DAGRunID = "run-old"
+	status.AttemptID = attempt.ID()
+	status.Status = ir.Succeeded
+	require.NoError(t, attempt.Write(ctx, status))
+	require.NoError(t, attempt.Close(ctx))
+
+	today, err := th.DAGRunMgr.GetLatestStatus(ctx, dag.DAG)
+	require.NoError(t, err)
+	require.Empty(t, today.DAGRunID, "the lookup limited to today finds no run")
+
+	allHistory := th.DAGRunMgr.AllHistory()
+	all, err := allHistory.GetLatestStatus(ctx, dag.DAG)
+	require.NoError(t, err)
+	require.Equal(t, "run-old", all.DAGRunID)
+}
+
+// ReadLatestStatus returns the initial status only for a DAG without a run. A
+// latest run whose status cannot be read is an error, which GetLatestStatus
+// still reports as the initial status.
+func TestManagerReadLatestStatus(t *testing.T) {
+	th := test.Setup(t, test.WithStatusPersistence())
+	ctx := th.Context
+
+	t.Run("NoRun", func(t *testing.T) {
+		dag := th.DAG(t, "steps:\n  - name: one\n    command: echo one\n")
+		status, err := th.DAGRunMgr.ReadLatestStatus(ctx, dag.DAG)
+		require.NoError(t, err)
+		require.Empty(t, status.DAGRunID)
+	})
+
+	t.Run("UnreadableStatus", func(t *testing.T) {
+		dag := th.DAG(t, "steps:\n  - name: one\n    command: echo one\n")
+		attempt, err := th.DAGRunRepository.CreateAttempt(ctx, dag.DAG, time.Now(), "run-1", persis.DAGRunCreateAttemptOptions{})
+		require.NoError(t, err)
+		require.NoError(t, attempt.Open(ctx))
+		status := ir.InitialStatus(dag.DAG)
+		status.DAGRunID = "run-1"
+		status.AttemptID = attempt.ID()
+		status.Status = ir.Succeeded
+		require.NoError(t, attempt.Write(ctx, status))
+		require.NoError(t, attempt.Close(ctx))
+
+		files, err := filepath.Glob(filepath.Join(th.Config.Paths.DAGRunsDir, dag.Name, "dag-runs", "*", "*", "*", "*", "*", "status.jsonl"))
+		require.NoError(t, err)
+		require.Len(t, files, 1)
+		require.NoError(t, os.WriteFile(files[0], []byte("{not json\n"), 0o600))
+
+		_, err = th.DAGRunMgr.ReadLatestStatus(ctx, dag.DAG)
+		require.Error(t, err)
+
+		latest, err := th.DAGRunMgr.GetLatestStatus(ctx, dag.DAG)
+		require.NoError(t, err)
+		require.Empty(t, latest.DAGRunID)
+	})
+}
+
+func TestCheckServiceRun(t *testing.T) {
+	t.Parallel()
+
+	const steps = "steps:\n  - run: echo ok\n"
+	const service = "restart_policy: always\nrestart_wait_sec: 1\n" + steps
+
+	for _, tt := range []struct {
+		name    string
+		spec    string
+		status  ir.Status
+		age     time.Duration
+		ownRun  bool
+		refused bool
+	}{
+		{name: "Queued", spec: service, status: ir.Queued, refused: true},
+		{name: "Waiting", spec: service, status: ir.Waiting, refused: true},
+		// A run that waits for a worker has no process and no queue item.
+		{name: "NotStarted", spec: service, status: ir.NotStarted, refused: true},
+		// The scheduler fails such a run, and may not be running to do so.
+		{name: "NotStartedTooLong", spec: service, status: ir.NotStarted, age: runtime.ServiceRunStartTimeout + time.Minute},
+		{name: "Succeeded", spec: service, status: ir.Succeeded},
+		{name: "OwnRun", spec: service, status: ir.Queued, ownRun: true},
+		{name: "NoPolicy", spec: steps, status: ir.Queued},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			th := test.Setup(t)
+			dag := th.DAG(t, tt.spec)
+			const runID = "run-1"
+			createdAt := time.Now().Add(-tt.age)
+			attempt, err := th.DAGRunRepository.CreateAttempt(th.Context, dag.DAG, createdAt, runID, persis.DAGRunCreateAttemptOptions{})
+			require.NoError(t, err)
+			require.NoError(t, attempt.Open(th.Context))
+			require.NoError(t, attempt.Write(th.Context, ir.DAGRunStatus{
+				Name:      dag.Name,
+				DAGRunID:  runID,
+				AttemptID: attempt.ID(),
+				Status:    tt.status,
+				CreatedAt: createdAt.UnixMilli(),
+			}))
+			require.NoError(t, attempt.Close(th.Context))
+
+			newRun := "run-2"
+			if tt.ownRun {
+				newRun = runID
+			}
+			err = th.DAGRunMgr.CheckServiceRun(th.Context, dag.DAG, newRun)
+			if tt.refused {
+				require.ErrorIs(t, err, runtime.ErrServiceRunActive)
+				return
+			}
+			require.NoError(t, err)
+		})
+	}
+
+	t.Run("NoRun", func(t *testing.T) {
+		t.Parallel()
+
+		th := test.Setup(t)
+		dag := th.DAG(t, service)
+		require.NoError(t, th.DAGRunMgr.CheckServiceRun(th.Context, dag.DAG, "run-1"))
+	})
 }

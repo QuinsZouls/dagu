@@ -6,7 +6,10 @@
 package desktop
 
 import (
+	"errors"
+	"fmt"
 	"image"
+	"slices"
 	"sync"
 	"syscall"
 	"unsafe"
@@ -32,14 +35,30 @@ var (
 	procSetWindowPos        = user32.NewProc("SetWindowPos")
 	procMonitorFromWindow   = user32.NewProc("MonitorFromWindow")
 	procMonitorFromPoint    = user32.NewProc("MonitorFromPoint")
+	procGetWindow           = user32.NewProc("GetWindow")
+	procIsWindowEnabled     = user32.NewProc("IsWindowEnabled")
+	procPrintWindow         = user32.NewProc("PrintWindow")
+	procIsHungAppWindow     = user32.NewProc("IsHungAppWindow")
+	procGetDpiForWindow     = user32.NewProc("GetDpiForWindow")
+	procFindWindowExW       = user32.NewProc("FindWindowExW")
 
 	dwmapi                    = windows.NewLazySystemDLL("dwmapi.dll")
 	procDwmGetWindowAttribute = dwmapi.NewProc("DwmGetWindowAttribute")
+
+	shcore               = windows.NewLazySystemDLL("shcore.dll")
+	procGetDpiForMonitor = shcore.NewProc("GetDpiForMonitor")
 )
+
+// frameClass is the class of the frame a Store app is shown in. The frame
+// belongs to ApplicationFrameHost, and the app's own window is a child of
+// it that the app's process owns.
+const frameClass = "ApplicationFrameWindow"
 
 const (
 	// gaRoot asks GetAncestor for the top-level window.
 	gaRoot = 2
+	// gwOwner asks GetWindow for the window that owns a window.
+	gwOwner = 4
 	// swRestore un-minimizes a window; swShow shows it at its current size;
 	// swMaximize maximizes it.
 	swRestore  = 9
@@ -60,6 +79,12 @@ const (
 	swpNoZOrder     = 0x0004
 	swpNoActivate   = 0x0010
 	dwmExtendedRect = 9
+	// pwRenderFullContent makes PrintWindow render what the window manager
+	// composes, GPU-drawn content included.
+	pwRenderFullContent = 0x2
+	// mdtEffectiveDPI asks GetDpiForMonitor for the scale the display
+	// settings give a monitor.
+	mdtEffectiveDPI = 0
 )
 
 // enumWindowsCallback is made once: Go never frees a callback and caps how
@@ -71,17 +96,24 @@ var (
 	enumOut *[]WindowID
 
 	enumWindowsCallback = syscall.NewCallback(func(hwnd uintptr, _ uintptr) uintptr {
-		if visible, _, _ := procIsWindowVisible.Call(hwnd); visible == 0 {
+		if visible, _, _ := procIsWindowVisible.Call(hwnd); visible == 0 || cloaked(windows.HWND(hwnd)) {
 			return 1 // keep enumerating
 		}
-		if w := windowID(windows.HWND(hwnd)); w.Title != "" {
-			*enumOut = append(*enumOut, w)
-		}
+		*enumOut = append(*enumOut, windowID(windows.HWND(hwnd)))
 		return 1
 	})
 )
 
 func (windowsBackend) Windows() []WindowID {
+	return slices.DeleteFunc(visibleWindows(), func(w WindowID) bool { return w.Title == "" })
+}
+
+func (windowsBackend) ReachableWindows() []WindowID {
+	return visibleWindows()
+}
+
+// visibleWindows lists the top-level windows on the screen, titled or not.
+func visibleWindows() []WindowID {
 	// EnumWindows visits top-level windows front of the Z-order first, so
 	// the slice keeps that order.
 	enumMu.Lock()
@@ -140,6 +172,14 @@ func (windowsBackend) WindowAt(x, y int) WindowID {
 	return windowID(windows.HWND(hwnd))
 }
 
+// inputWindowAt is the window pointer input at a position reaches: the
+// innermost one there, which may belong to another process than the
+// top-level window WindowAt names.
+func inputWindowAt(x, y int) WindowID {
+	hwnd, _, _ := procWindowFromPoint.Call(pointArg(x, y))
+	return windowID(windows.HWND(hwnd))
+}
+
 func (windowsBackend) Maximize(w WindowID) (bool, error) {
 	if w.Handle == 0 {
 		return false, nil
@@ -175,17 +215,61 @@ func signedArg(n int32) uintptr {
 	return uintptr(int64(n)) //nolint:gosec // Win32 reads the bits as a signed index
 }
 
-// windowID names a window by its handle, title, process, application, and
-// frame.
+// windowID names a window by its handle, title, process, application,
+// frame, and whether it is minimized.
 func windowID(hwnd windows.HWND) WindowID {
 	if hwnd == 0 {
 		return WindowID{}
 	}
-	var pid uint32
-	_, _ = windows.GetWindowThreadProcessId(hwnd, &pid)
+	pid := windowProcess(hwnd)
 	title := make([]uint16, 256)
 	n, _, _ := procGetWindowTextW.Call(uintptr(hwnd), uintptr(unsafe.Pointer(&title[0])), uintptr(len(title))) //nolint:gosec // Win32 takes the buffer address as uintptr
-	return WindowID{Handle: uint64(hwnd), Title: windows.UTF16ToString(title[:n]), PID: pid, App: appName(hwnd), Bounds: windowBounds(hwnd)}
+	iconic, _, _ := procIsIconic.Call(uintptr(hwnd))
+	return WindowID{Handle: uint64(hwnd), Title: windows.UTF16ToString(title[:n]), PID: pid, App: imageName(pid), Bounds: windowBounds(hwnd), Minimized: iconic != 0}
+}
+
+// windowProcess returns the process whose window hwnd shows: the one that
+// owns it, or for a Store app's frame, the app in it. A frame that holds no
+// window of another process is its owner's.
+func windowProcess(hwnd windows.HWND) uint32 {
+	var owner uint32
+	if _, err := windows.GetWindowThreadProcessId(hwnd, &owner); err != nil {
+		return 0
+	}
+	if className(hwnd) != frameClass {
+		return owner
+	}
+	var child uintptr
+	for {
+		// FindWindowExW answers the first child, or the one after the child
+		// it is given, and none past the last.
+		if child, _, _ = procFindWindowExW.Call(uintptr(hwnd), child, 0, 0); child == 0 {
+			return owner
+		}
+		var pid uint32
+		if _, err := windows.GetWindowThreadProcessId(windows.HWND(child), &pid); err == nil && pid != owner {
+			return pid
+		}
+	}
+}
+
+// className returns the class of a window, or "" when it cannot be read.
+func className(hwnd windows.HWND) string {
+	var buf [256]uint16
+	n, err := windows.GetClassName(hwnd, &buf[0], int32(len(buf)))
+	if err != nil {
+		return ""
+	}
+	return windows.UTF16ToString(buf[:n])
+}
+
+// cloaked reports a window the window manager keeps off the screen while
+// Win32 still calls it visible, such as a closed Store app's frame or a
+// window on another virtual desktop.
+func cloaked(hwnd windows.HWND) bool {
+	var state uint32
+	err := windows.DwmGetWindowAttribute(hwnd, windows.DWMWA_CLOAKED, unsafe.Pointer(&state), uint32(unsafe.Sizeof(state))) //nolint:gosec // DWM writes the state into the address it is given
+	return err == nil && state != 0
 }
 
 // windowBounds is a window's visible frame in display pixels. The window
@@ -200,4 +284,89 @@ func windowBounds(hwnd windows.HWND) image.Rectangle {
 		}
 	}
 	return image.Rect(int(rect.Left), int(rect.Top), int(rect.Right), int(rect.Bottom))
+}
+
+// holdsOwner reports whether a window keeps the window that owns it
+// disabled, as a modal dialog or a message box does until it is answered.
+func holdsOwner(hwnd windows.HWND) bool {
+	owner, _, _ := procGetWindow.Call(uintptr(hwnd), gwOwner)
+	if owner == 0 {
+		return false
+	}
+	enabled, _, _ := procIsWindowEnabled.Call(owner)
+	return enabled == 0
+}
+
+// CaptureApps draws each window with PrintWindow, which renders a window's
+// own content whether or not other windows cover it. Windows.Graphics.Capture
+// would need WinRT activation and a Direct3D device through COM vtables, and
+// shows a border around each window it captures. A window whose application
+// does not answer is left out, since PrintWindow may wait for it. A window
+// the system stretches to the display's scale, as it does one of an
+// application unaware of that scale, fails the capture: PrintWindow draws it
+// at a size the screen does not show.
+func (windowsBackend) CaptureApps(apps []string) (Capture, error) {
+	if err := capturable(); err != nil {
+		return Capture{}, err
+	}
+	var shown []WindowID
+	for _, w := range visibleWindows() {
+		hwnd := uintptr(w.Handle) //nolint:gosec // a window handle round-trips through uintptr for Win32
+		if !appIn(w.App, apps) || flag(procIsIconic, hwnd) || flag(procIsHungAppWindow, hwnd) {
+			continue
+		}
+		if stretched(hwnd) {
+			return Capture{}, fmt.Errorf("%s draws its windows at another scale than the display's", w.App)
+		}
+		shown = append(shown, w)
+	}
+	width, height := screenSize()
+	return compose(image.Rect(0, 0, width, height), shown, windowCaptureWait, printWindow)
+}
+
+// printWindow returns a window's picture of its Bounds.
+func printWindow(w WindowID) (*image.RGBA, error) {
+	hwnd := uintptr(w.Handle) //nolint:gosec // a window handle round-trips through uintptr for Win32
+	var frame windows.Rect
+	if ok, _, err := procGetWindowRect.Call(hwnd, uintptr(unsafe.Pointer(&frame))); ok == 0 { //nolint:gosec // Win32 takes the buffer address as uintptr
+		return nil, fmt.Errorf("GetWindowRect: %w", err)
+	}
+	width, height := int(frame.Right-frame.Left), int(frame.Bottom-frame.Top)
+	if width <= 0 || height <= 0 {
+		return nil, errors.New("the window has no size")
+	}
+	img, err := paintBitmap(width, height, func(memory, _ uintptr) error {
+		if ok, _, err := procPrintWindow.Call(hwnd, memory, pwRenderFullContent); ok == 0 {
+			return fmt.Errorf("PrintWindow: %w", err)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	// The window's rectangle holds an invisible resize border around the
+	// frame Bounds names.
+	return Crop(img, w.Bounds.Sub(image.Pt(int(frame.Left), int(frame.Top)))), nil
+}
+
+// flag calls a Win32 function of a window that answers a BOOL.
+func flag(proc *windows.LazyProc, hwnd uintptr) bool {
+	yes, _, _ := proc.Call(hwnd)
+	return yes != 0
+}
+
+// stretched reports a window drawn at another scale than its monitor's,
+// which the system stretches to fit. Before Windows 10 1607, which has no
+// scale per window, it reports none.
+func stretched(hwnd uintptr) bool {
+	if procGetDpiForWindow.Find() != nil || procGetDpiForMonitor.Find() != nil {
+		return false
+	}
+	own, _, _ := procGetDpiForWindow.Call(hwnd)
+	monitor, _, _ := procMonitorFromWindow.Call(hwnd, monitorNearest)
+	var dpiX, dpiY uint32
+	if hr, _, _ := procGetDpiForMonitor.Call(monitor, mdtEffectiveDPI, uintptr(unsafe.Pointer(&dpiX)), uintptr(unsafe.Pointer(&dpiY))); hr != 0 { //nolint:gosec // Win32 takes the buffer addresses as uintptr
+		return false
+	}
+	return own != 0 && uint32(own) != dpiX //nolint:gosec // a DPI fits 32 bits
 }

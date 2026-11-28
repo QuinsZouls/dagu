@@ -5,6 +5,8 @@ package coordinator
 
 import (
 	"context"
+	"net/http"
+	"net/url"
 	"testing"
 	"time"
 
@@ -41,4 +43,19 @@ func NotifyDispatchAvailableForTest(h *Handler) {
 // ExpireHeldDispatchesForTest fails held dispatches whose wait passed at now.
 func ExpireHeldDispatchesForTest(h *Handler, now time.Time) {
 	h.expireHeldDispatches(context.Background(), now)
+}
+
+// DropOrphanedDispatchesForTest drops the pending dispatches, long pending at
+// now, whose runs no longer await them.
+func DropOrphanedDispatchesForTest(h *Handler, now time.Time) {
+	h.dropOrphanedDispatches(context.Background(), now)
+}
+
+// SetCheckProxyForTest makes Check dial through proxy, as gRPC does when
+// the environment names one.
+func SetCheckProxyForTest(t testing.TB, proxy *url.URL) {
+	t.Helper()
+	previous := proxyFromEnvironment
+	proxyFromEnvironment = func(*http.Request) (*url.URL, error) { return proxy, nil }
+	t.Cleanup(func() { proxyFromEnvironment = previous })
 }

@@ -5,15 +5,18 @@ package computer
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"image"
 	"image/color"
+	"image/draw"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -31,14 +34,19 @@ import (
 )
 
 // fakeBackend is a desktop that records input and shows a screen. Each
-// left click moves on to the next of afterClicks, if any remain.
+// left click moves on to the next of afterClicks, and each scroll to the
+// next of afterWheels, if any remain.
 type fakeBackend struct {
 	mu          sync.Mutex
 	screen      *image.RGBA
 	afterClicks []*image.RGBA
+	afterWheels []*image.RGBA
 	events      []string
-	// typeErr fails typing when set.
-	typeErr error
+	// typeErr fails typing, and positionErr reading the pointer's
+	// position, when set.
+	typeErr, positionErr error
+	// pointer is where the pointer rests, which Position reports.
+	pointer image.Point
 	// lastEvent and personInputAt are when the desktop last received input
 	// from the step and from a person.
 	lastEvent     time.Time
@@ -47,8 +55,11 @@ type fakeBackend struct {
 	// at that moment.
 	personChecks int
 	// focus is the window with the keyboard focus, and under is the window
-	// under any position; zero means the system does not say.
+	// under any position; zero means the system does not say. focusNext
+	// lists windows FocusedWindow reports first, one a call, as a window
+	// that comes and goes would.
 	focus, under desktop.WindowID
+	focusNext    []desktop.WindowID
 	// app is the application the front window reports to WindowAt and
 	// FocusedWindow when no explicit window is set, so a recording captures
 	// an application; "" is a host that does not report one.
@@ -63,8 +74,25 @@ type fakeBackend struct {
 	windows []desktop.WindowID
 	raised  []desktop.WindowID
 	onRaise func(desktop.WindowID)
-	// captures counts the screenshots taken.
+	// reachable are the windows only ReachableWindows lists besides
+	// windows, such as a status item's.
+	reachable []desktop.WindowID
+	// released records the buttons released.
+	released []desktop.Button
+	// captures counts the screenshots taken, of the screen or of windows.
 	captures int
+	// windowShots draw windows, by handle and in display pixels, as a
+	// window capture shows them where the screen does not, such as a window
+	// another covers; captureErr fails every window capture.
+	windowShots map[uint64]*image.RGBA
+	captureErr  error
+	// onType runs on every typing, and onKey on every key pressed, so a
+	// test can make either change a field.
+	onType func(text string)
+	onKey  func(key desktop.Key)
+	// onPress runs on every left button press, so a test can make a click
+	// change what the elements reader sees.
+	onPress func()
 	// maximized records the windows Maximize changed. A window in
 	// fixedSize cannot be maximized; one maximized once stays so.
 	maximized []desktop.WindowID
@@ -104,12 +132,32 @@ func (b *fakeBackend) record(event string) {
 	b.lastEvent = time.Now()
 }
 
+// recordAccessibility logs what the step did to an element through
+// Accessibility, a focus or a pattern, which reaches the application without
+// passing through the desktop's input, so the desktop does not report it as
+// input.
+func (b *fakeBackend) recordAccessibility(event string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.events = append(b.events, event)
+}
+
 // personUses records input from a person now. The time is a moment ahead,
 // so it follows every earlier reading of a clock as coarse as Windows'.
 func (b *fakeBackend) personUses() {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.personInputAt = time.Now().Add(time.Millisecond)
+}
+
+// personUsesAfterEcho records input from a person a moment after the
+// desktop could still be reporting the step's own input, which the driver
+// allows a second for, so the step tells the two apart however recently it
+// sent input.
+func (b *fakeBackend) personUsesAfterEcho() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.personInputAt = time.Now().Add(1100 * time.Millisecond)
 }
 
 // personKeepsUsing makes the next checks find a person using the desktop,
@@ -146,6 +194,40 @@ func (b *fakeBackend) Capture() (*image.RGBA, error) {
 	return b.screen, nil
 }
 
+// CaptureApps shows the listed windows of the applications asked for, the
+// front first, as the screen shows them unless windowShots draws them, over
+// black.
+func (b *fakeBackend) CaptureApps(apps []string) (desktop.Capture, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.captures++
+	if b.captureErr != nil {
+		return desktop.Capture{}, b.captureErr
+	}
+	var shown []desktop.WindowID
+	var area image.Rectangle
+	for _, w := range append(slices.Clone(b.windows), b.reachable...) {
+		named := slices.ContainsFunc(apps, func(app string) bool { return strings.EqualFold(app, w.App) })
+		if w.App != "" && named && w.Bounds.Overlaps(b.screen.Bounds()) {
+			shown = append(shown, w)
+			area = area.Union(w.Bounds)
+		}
+	}
+	if len(shown) == 0 {
+		return desktop.Capture{}, desktop.ErrNoWindows
+	}
+	canvas := image.NewRGBA(area.Intersect(b.screen.Bounds()))
+	draw.Draw(canvas, canvas.Bounds(), image.Black, image.Point{}, draw.Src)
+	for _, w := range slices.Backward(shown) {
+		src := b.screen
+		if shot, ok := b.windowShots[w.Handle]; ok {
+			src = shot
+		}
+		draw.Draw(canvas, w.Bounds, src, w.Bounds.Min, draw.Src)
+	}
+	return desktop.Capture{Image: canvas, Windows: shown}, nil
+}
+
 // fakeElements is a window whose elements a test lists by hand. The list
 // can change after a number of reads, as a screen does.
 type fakeElements struct {
@@ -154,13 +236,21 @@ type fakeElements struct {
 	elements []desktop.Element
 	// err fails every read when set.
 	err error
+	// noWindow is how many reads find no window in front, as between one
+	// window closing and the next one opening; frontErr fails every read
+	// of the window in front, as a reader that cannot reach it does.
+	noWindow int
+	frontErr error
 	// opens counts how often the executor opened the reader; reads counts
 	// the looks at the window.
 	opens, reads int
-	// then replaces elements once reads reaches after.
-	after  int
-	then   []desktop.Element
-	closed bool
+	// then replaces elements once reads reaches after, and nextWindow
+	// the window once reads reaches windowAfter.
+	after       int
+	then        []desktop.Element
+	windowAfter int
+	nextWindow  *desktop.Element
+	closed      bool
 	// focused is the element with the keyboard focus, once one has it.
 	focused  desktop.Element
 	hasFocus bool
@@ -180,6 +270,58 @@ type fakeElements struct {
 	tableHeaders []string
 	tableRows    [][]string
 	tableErr     error
+	// windows are the readers of windows other than this one, by handle,
+	// which InWindow returns; any other handle reads this window.
+	windows map[uint64]*fakeElements
+	// foreground lists the elements, by id or name, whose patterns bring
+	// their window forward, which a reader of one window refuses.
+	foreground map[string]bool
+}
+
+// InWindow reads the window a test listed under the handle, or this one.
+func (f *fakeElements) InWindow(w desktop.WindowID) desktop.Elements {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if other, ok := f.windows[w.Handle]; ok {
+		return windowElements{other}
+	}
+	return windowElements{f}
+}
+
+// windowElements is a fake window read through InWindow.
+type windowElements struct{ *fakeElements }
+
+// Apply refuses a pattern that brings the window forward, as Windows'
+// proxies for Win32 and Windows Forms controls do.
+func (w windowElements) Apply(e desktop.Element, pattern desktop.Pattern, value string) error {
+	w.mu.Lock()
+	refused := w.foreground[focusedID(e)]
+	w.mu.Unlock()
+	if refused {
+		return desktop.ErrForeground
+	}
+	return w.fakeElements.Apply(e, pattern, value)
+}
+
+// bringsForward makes an element's patterns bring its window forward.
+func (f *fakeElements) bringsForward(id string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.foreground == nil {
+		f.foreground = map[string]bool{}
+	}
+	f.foreground[id] = true
+}
+
+// behind lists a window apart from the one in front, read through InWindow
+// by its handle.
+func (f *fakeElements) behind(handle uint64, window *fakeElements) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.windows == nil {
+		f.windows = map[uint64]*fakeElements{}
+	}
+	f.windows[handle] = window
 }
 
 // Rows returns the scripted table rows, each cell under the column a
@@ -248,14 +390,32 @@ func (f *fakeElements) arriveAfter(reads int, elements []desktop.Element) {
 	f.after, f.then = f.reads+reads, elements
 }
 
+// comeForwardAfter puts another window in front once the window in front has
+// been read reads more times, as another application coming forward would.
+func (f *fakeElements) comeForwardAfter(reads int, window desktop.Element) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.windowAfter, f.nextWindow = f.reads+reads, &window
+}
+
 // FrontWindow counts one look at the window, which the elements read
 // after it belong to.
 func (f *fakeElements) FrontWindow() (desktop.Element, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.noWindow > 0 {
+		f.noWindow--
+		return desktop.Element{}, desktop.ErrNoWindow
+	}
+	if f.frontErr != nil {
+		return desktop.Element{}, f.frontErr
+	}
 	f.reads++
 	if f.then != nil && f.reads > f.after {
 		f.elements, f.then = f.then, nil
+	}
+	if f.nextWindow != nil && f.reads > f.windowAfter {
+		f.window, f.nextWindow = *f.nextWindow, nil
 	}
 	return f.window, nil
 }
@@ -267,7 +427,8 @@ func (f *fakeElements) current() (desktop.Element, []desktop.Element, error) {
 	if f.err != nil {
 		return desktop.Element{}, nil, f.err
 	}
-	return f.window, f.elements, nil
+	// A reader gets the window as it is now, apart from later changes.
+	return f.window, slices.Clone(f.elements), nil
 }
 
 func (f *fakeElements) Find(sel desktop.Selector) ([]desktop.Element, error) {
@@ -368,11 +529,16 @@ func (f *fakeElements) Apply(e desktop.Element, pattern desktop.Pattern, value s
 		f.mu.Unlock()
 		return desktop.ErrNoPattern
 	}
-	if pattern == desktop.PatternSetValue {
-		for i := range f.elements {
-			if focusedID(f.elements[i]) == id {
-				f.elements[i].Value = value
-			}
+	for i := range f.elements {
+		if focusedID(f.elements[i]) != id {
+			continue
+		}
+		switch {
+		case pattern == desktop.PatternSetValue:
+			f.elements[i].Value = value
+		case pattern == desktop.PatternToggle:
+			// A toggle flips a checkbox's state, as a real one does.
+			f.elements[i].Value = map[string]string{"true": "false", "false": "true"}[f.elements[i].Value]
 		}
 	}
 	onApply := f.onApply
@@ -418,6 +584,14 @@ func (f *fakeElements) shift(dx, dy int) {
 	}
 }
 
+// show puts a window and its elements in front, as another window coming
+// up or the window changing would.
+func (f *fakeElements) show(window desktop.Element, elements []desktop.Element) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.window, f.elements, f.then = window, elements, nil
+}
+
 // retitle changes the window's title.
 func (f *fakeElements) retitle(name string) {
 	f.mu.Lock()
@@ -456,17 +630,28 @@ func (b *fakeBackend) MoveTo(x, y int) error {
 	return nil
 }
 
-func (b *fakeBackend) Position() (int, int, error) { return 0, 0, nil }
+func (b *fakeBackend) Position() (int, int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.pointer.X, b.pointer.Y, b.positionErr
+}
 
 func (b *fakeBackend) Button(button desktop.Button, down bool, clicks int) error {
 	if !down {
+		b.mu.Lock()
+		b.released = append(b.released, button)
+		b.mu.Unlock()
 		return nil
 	}
 	b.record(fmt.Sprintf("%s down #%d", button, clicks))
 	b.mu.Lock()
-	defer b.mu.Unlock()
 	if button == desktop.ButtonLeft && len(b.afterClicks) > 0 {
 		b.screen, b.afterClicks = b.afterClicks[0], b.afterClicks[1:]
+	}
+	onPress := b.onPress
+	b.mu.Unlock()
+	if onPress != nil && button == desktop.ButtonLeft {
+		onPress()
 	}
 	return nil
 }
@@ -496,12 +681,47 @@ func stripes(width, height, n int) *image.RGBA {
 
 func (b *fakeBackend) Wheel(dx, dy int) error {
 	b.record(fmt.Sprintf("wheel %d,%d", dx, dy))
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if len(b.afterWheels) > 0 {
+		b.screen, b.afterWheels = b.afterWheels[0], b.afterWheels[1:]
+	}
 	return nil
 }
 
+// nudged brightens a small block of a screen by step, a change that keeps
+// the screen's fingerprint, as a short scroll of a small list does.
+func nudged(screen *image.RGBA, step uint8) *image.RGBA {
+	return brightened(screen, image.Rect(100, 50, 140, 90), step)
+}
+
+// withCaret draws a text caret on a screen, as one that blinks shows.
+func withCaret(screen *image.RGBA) *image.RGBA {
+	return brightened(screen, image.Rect(20, 20, 24, 54), 40)
+}
+
+func brightened(screen *image.RGBA, area image.Rectangle, step uint8) *image.RGBA {
+	out := image.NewRGBA(screen.Bounds())
+	copy(out.Pix, screen.Pix)
+	for y := area.Min.Y; y < area.Max.Y; y++ {
+		for x := area.Min.X; x < area.Max.X; x++ {
+			c := out.RGBAAt(x, y)
+			out.SetRGBA(x, y, color.RGBA{R: c.R + step, G: c.G + step, B: c.B + step, A: c.A})
+		}
+	}
+	return out
+}
+
 func (b *fakeBackend) Key(key desktop.Key, down bool) error {
-	if down {
-		b.record("key " + string(key))
+	if !down {
+		return nil
+	}
+	b.record("key " + string(key))
+	b.mu.Lock()
+	onKey := b.onKey
+	b.mu.Unlock()
+	if onKey != nil {
+		onKey(key)
 	}
 	return nil
 }
@@ -514,12 +734,23 @@ func (b *fakeBackend) Type(text string) error {
 		return err
 	}
 	b.record("type " + text)
+	b.mu.Lock()
+	onType := b.onType
+	b.mu.Unlock()
+	if onType != nil {
+		onType(text)
+	}
 	return nil
 }
 
 func (b *fakeBackend) FocusedWindow() desktop.WindowID {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if len(b.focusNext) > 0 {
+		w := b.focusNext[0]
+		b.focusNext = b.focusNext[1:]
+		return w
+	}
 	if b.focus.Known() {
 		return b.focus
 	}
@@ -544,6 +775,12 @@ func (b *fakeBackend) Windows() []desktop.WindowID {
 	return append([]desktop.WindowID(nil), b.windows...)
 }
 
+func (b *fakeBackend) ReachableWindows() []desktop.WindowID {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return append(append([]desktop.WindowID(nil), b.windows...), b.reachable...)
+}
+
 func (b *fakeBackend) Raise(w desktop.WindowID) error {
 	b.mu.Lock()
 	b.raised = append(b.raised, w)
@@ -566,6 +803,13 @@ func (b *fakeBackend) Maximize(w desktop.WindowID) (bool, error) {
 	return true, nil
 }
 
+// raisedWindows lists the windows Raise brought forward.
+func (b *fakeBackend) raisedWindows() []desktop.WindowID {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return slices.Clone(b.raised)
+}
+
 // maximizedWindows lists the windows Maximize changed.
 func (b *fakeBackend) maximizedWindows() []desktop.WindowID {
 	b.mu.Lock()
@@ -582,6 +826,44 @@ func (b *fakeBackend) focusOn(window desktop.WindowID) {
 
 func (b *fakeBackend) Close() error { return nil }
 
+// fakeMarks records the marks a step shows. onShow, when set, runs as one
+// shows, so a test can place it among the step's input.
+type fakeMarks struct {
+	mu     sync.Mutex
+	shown  []desktop.Mark
+	closed bool
+	onShow func(desktop.Mark)
+}
+
+func (m *fakeMarks) Show(mark desktop.Mark) error {
+	m.mu.Lock()
+	m.shown = append(m.shown, mark)
+	onShow := m.onShow
+	m.mu.Unlock()
+	if onShow != nil {
+		onShow(mark)
+	}
+	return nil
+}
+
+func (m *fakeMarks) Close() error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.closed = true
+	return nil
+}
+
+// marked lists each mark shown as its label and target.
+func (m *fakeMarks) marked() []string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make([]string, len(m.shown))
+	for i, mark := range m.shown {
+		out[i] = fmt.Sprintf("%s %v", mark.Label, mark.Target)
+	}
+	return out
+}
+
 // scriptedSession answers each observation with the next scripted turn and
 // records the observations.
 type scriptedSession struct {
@@ -591,9 +873,14 @@ type scriptedSession struct {
 	observations []computeruse.Observation
 	// onNext runs at the start of every request.
 	onNext func()
+	// elementTurns lets the session be sent the element list without a
+	// screenshot, as the generic session may be.
+	elementTurns bool
 }
 
 func (s *scriptedSession) ImageLimit() computeruse.ImageLimit { return s.limit }
+
+func (s *scriptedSession) ElementTurns() bool { return s.elementTurns }
 
 func (s *scriptedSession) Next(_ context.Context, obs computeruse.Observation) (*computeruse.Turn, error) {
 	if s.onNext != nil {
@@ -611,8 +898,23 @@ func (s *scriptedSession) Next(_ context.Context, obs computeruse.Observation) (
 	return turn, nil
 }
 
+// requests lists the note of every observation and whether it asked for
+// the model's report alone.
+func (s *scriptedSession) requests() (notes []string, reportOnly []bool) {
+	for _, obs := range s.observations {
+		notes = append(notes, obs.Note)
+		reportOnly = append(reportOnly, obs.ReportOnly)
+	}
+	return notes, reportOnly
+}
+
 func done(summary string) *computeruse.Turn {
 	return &computeruse.Turn{Done: &computeruse.Done{Success: true, Summary: summary}, Usage: llmpkg.Usage{PromptTokens: 10, CompletionTokens: 2}}
+}
+
+// said is a turn in which the model only answers in text.
+func said(text string) *computeruse.Turn {
+	return &computeruse.Turn{Text: text}
 }
 
 func actions(list ...computeruse.Action) *computeruse.Turn {
@@ -623,6 +925,10 @@ func clickAt(x, y int) computeruse.Action {
 	return computeruse.Action{CallID: "c", Kind: computeruse.KindClick, Point: &computeruse.Point{X: x, Y: y}}
 }
 
+func scrollDownAt(x, y int) computeruse.Action {
+	return computeruse.Action{CallID: "s", Kind: computeruse.KindScroll, Point: &computeruse.Point{X: x, Y: y}, ScrollY: 3}
+}
+
 // visionModel answers extract and judge requests with a respond tool call.
 // Requests are told apart by the schema: judge requests ask for answer.
 type visionModel struct {
@@ -630,12 +936,40 @@ type visionModel struct {
 	extract  string
 	truths   map[string]bool
 	requests []*llmpkg.ChatRequest
+	// prose answers the first requests in plain text, one entry each,
+	// without the respond call.
+	prose []string
+	// badArgs answers the next requests with a respond call whose
+	// arguments are each entry, which need not be valid JSON.
+	badArgs []string
+	// onChat runs at the start of every request, as the screen may change
+	// while the model answers.
+	onChat func()
 }
 
 func (m *visionModel) Chat(_ context.Context, req *llmpkg.ChatRequest) (*llmpkg.ChatResponse, error) {
+	if m.onChat != nil {
+		m.onChat()
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.requests = append(m.requests, req)
+	// Record what this call carried: a retry appends to req.Messages.
+	sent := *req
+	sent.Messages = slices.Clone(req.Messages)
+	m.requests = append(m.requests, &sent)
+	if len(m.prose) > 0 {
+		text := m.prose[0]
+		m.prose = m.prose[1:]
+		return &llmpkg.ChatResponse{Content: text, Usage: llmpkg.Usage{PromptTokens: 5, CompletionTokens: 1}}, nil
+	}
+	if len(m.badArgs) > 0 {
+		args := m.badArgs[0]
+		m.badArgs = m.badArgs[1:]
+		return &llmpkg.ChatResponse{
+			ToolCalls: []llmpkg.ToolCall{{ID: "r", Type: "function", Function: llmpkg.ToolCallFunction{Name: agentstep.RespondToolName, Arguments: args}}},
+			Usage:     llmpkg.Usage{PromptTokens: 5, CompletionTokens: 1},
+		}, nil
+	}
 	arguments := m.extract
 	properties, _ := req.Tools[0].Function.Parameters["properties"].(map[string]any)
 	if _, judge := properties["answer"]; judge {
@@ -666,6 +1000,8 @@ type testRun struct {
 	dataDir   string
 	artifacts string
 	workDir   string
+	// runID is the DAG run the steps belong to, run-1 when empty.
+	runID string
 	// desktopLock is the desktop lock the run's steps take; runs that share
 	// it share a desktop.
 	desktopLock string
@@ -678,8 +1014,10 @@ type testRun struct {
 	llm      *ir.LLMConfig
 	// sessions supplies the session for each act, in order.
 	sessions []*scriptedSession
-	// sessionErrors fails session creation for the named models.
-	sessionErrors map[string]error
+	// sessionErrors fails session creation for the named models, and
+	// sessionOptions keeps what each session was opened with.
+	sessionErrors  map[string]error
+	sessionOptions []computeruse.Options
 	// personWait, when set, bounds how long a step waits for a person.
 	personWait time.Duration
 	// checkDesktop reports whether the desktop can be automated, to the step
@@ -691,14 +1029,25 @@ type testRun struct {
 	// parent, when set, is the context the step runs under, so a test can
 	// cancel it.
 	parent context.Context
-	// protect names processes, and protectApps applications, whose windows
-	// the step must not operate.
-	protect     []uint32
-	protectApps []string
-	launches    [][]string
+	// protect names processes, protectApps applications, and protectTitles
+	// window titles, whose windows the step must not operate.
+	protect       []uint32
+	protectApps   []string
+	protectTitles []string
+	launches      [][]string
+	// onLaunch, when set, runs on every launch, so a test can bring the
+	// launched application to the front.
+	onLaunch func()
 	// remote runs the step as if in a remote desktop session rather than
 	// at the console, where it does not wait for a person by default.
 	remote bool
+	// onProgress, when set, sees the step's session whenever it changes, as
+	// a view of a running step does.
+	onProgress func(*ir.AgentSession)
+	// marks records the marks the step shows, and marksErr fails opening
+	// them when set.
+	marks    *fakeMarks
+	marksErr error
 }
 
 func newTestRun(t *testing.T) *testRun {
@@ -712,6 +1061,7 @@ func newTestRun(t *testing.T) *testRun {
 		backend:     newFakeBackend(400, 200),
 		vision:      &visionModel{},
 		llm:         &ir.LLMConfig{Provider: "openai", Model: "test-model"},
+		marks:       &fakeMarks{},
 	}
 }
 
@@ -762,22 +1112,18 @@ func (r *testRun) execute(withJSON string, session *ir.AgentSession) *stepExecut
 		}
 		r.elements.mu.Lock()
 		r.elements.opens++
-		if r.elements.onFocus == nil {
-			r.elements.onFocus = func(e desktop.Element) { r.backend.record("focus " + focusedID(e)) }
-		}
-		if r.elements.onApply == nil {
-			r.elements.onApply = func(e desktop.Element, pattern desktop.Pattern, value string) {
-				if pattern == desktop.PatternSetValue {
-					r.backend.record(fmt.Sprintf("set %s=%s", focusedID(e), value))
-					return
-				}
-				r.backend.record(string(pattern) + " " + focusedID(e))
-			}
-		}
 		r.elements.mu.Unlock()
+		r.logAccessibility(r.elements)
 		return r.elements, nil
 	}
+	execution.exec.openMarks = func() (desktop.Marks, error) {
+		if r.marksErr != nil {
+			return nil, r.marksErr
+		}
+		return r.marks, nil
+	}
 	execution.exec.protectedApps = r.protectApps
+	execution.exec.protectedTitles = r.protectTitles
 	// A replay looks once for what it needs, so a miss is quick; a test
 	// that wants waiting sets find_within.
 	execution.exec.findWithin = 0
@@ -786,12 +1132,16 @@ func (r *testRun) execute(withJSON string, session *ir.AgentSession) *stepExecut
 	execution.exec.onConsole = func() bool { return !r.remote }
 	execution.exec.launch = func(dir, command string, args []string) error {
 		r.launches = append(r.launches, append([]string{dir, command}, args...))
+		if r.onLaunch != nil {
+			r.onLaunch()
+		}
 		return nil
 	}
 	execution.exec.newProvider = func(context.Context, *ir.LLMConfig) (llmpkg.Provider, error) {
 		return r.vision, nil
 	}
 	execution.exec.newSession = func(_ llmpkg.ProviderType, _ llmpkg.Provider, _ computeruse.Mode, opts computeruse.Options) (computeruse.Session, error) {
+		r.sessionOptions = append(r.sessionOptions, opts)
 		if err := r.sessionErrors[opts.Model]; err != nil {
 			return nil, err
 		}
@@ -814,8 +1164,39 @@ func (r *testRun) execute(withJSON string, session *ir.AgentSession) *stepExecut
 	execution.exec.SetStdout(&execution.stdout)
 	execution.exec.SetStderr(&execution.stderr)
 	execution.exec.SetAgentSession(session)
+	if r.onProgress != nil {
+		execution.exec.SetProgressCallback(func() { r.onProgress(execution.exec.GetAgentSession()) })
+	}
 	execution.err = execution.exec.Run(r.context())
 	return execution
+}
+
+// logAccessibility logs what the step does to the elements of a window
+// through Accessibility as the desktop's input log, unless the test watches
+// it itself.
+func (r *testRun) logAccessibility(f *fakeElements) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.onFocus == nil {
+		f.onFocus = func(e desktop.Element) { r.backend.recordAccessibility("focus " + focusedID(e)) }
+	}
+	if f.onApply == nil {
+		f.onApply = func(e desktop.Element, pattern desktop.Pattern, value string) {
+			if pattern == desktop.PatternSetValue {
+				r.backend.recordAccessibility(fmt.Sprintf("set %s=%s", focusedID(e), value))
+				return
+			}
+			r.backend.recordAccessibility(string(pattern) + " " + focusedID(e))
+		}
+	}
+}
+
+// openBehind lists window as the window with the handle, behind the one in
+// front, which a step reads in place of the one in front while it does not
+// hold the desktop.
+func (r *testRun) openBehind(handle uint64, window *fakeElements) {
+	r.logAccessibility(window)
+	r.elements.behind(handle, window)
 }
 
 func (r *testRun) context() context.Context {
@@ -830,7 +1211,7 @@ func (r *testRun) context() context.Context {
 	ctx := cmnconfig.WithConfig(parent, &cmnconfig.Config{Paths: cmnconfig.PathsConfig{DataDir: r.dataDir}})
 	return runtime.WithEnv(ctx, runtime.Env{
 		DAG:        &ir.DAG{Name: "invoices"},
-		DAGRunID:   "run-1",
+		DAGRunID:   cmp.Or(r.runID, "run-1"),
 		WorkerID:   "worker-a",
 		Scope:      scope,
 		WorkingDir: r.workDir,
@@ -895,5 +1276,16 @@ func blockRead(t *testing.T, dir string) (restore func()) {
 	return func() {
 		require.NoError(t, os.Remove(path))
 		require.NoError(t, os.WriteFile(path, data, 0o600))
+	}
+}
+
+// setValue sets an element's value, such as a checkbox's state.
+func (f *fakeElements) setValue(id, value string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for i := range f.elements {
+		if focusedID(f.elements[i]) == id {
+			f.elements[i].Value = value
+		}
 	}
 }

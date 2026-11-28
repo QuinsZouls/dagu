@@ -9,6 +9,7 @@ import (
 	"image"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/dagucloud/dagu/v2/internal/desktop"
 	"github.com/dagucloud/dagu/v2/internal/llm/computeruse"
@@ -23,9 +24,27 @@ const protectedAppsEnv = "DAGU_DESKTOP_PROTECTED_APPS"
 // recorded one and still be the window a turn was recorded on.
 const windowSizeTolerance = 2
 
+// A view still shows the same picture when no more than one in stillShare
+// of its pixels changed, or stillPixels in a small view: enough for a
+// blinking caret or a clock, too few for a list that scrolled.
+const (
+	stillShare  = 10000
+	stillPixels = 256
+)
+
+// protectedTitlesEnv lists window titles, separated by commas and matched
+// as a window title is anywhere else, whose windows a step never operates or
+// maximizes, such as the automation's own pages in a browser.
+const protectedTitlesEnv = "DAGU_DESKTOP_PROTECTED_TITLES"
+
 // protectedApps reads the applications a step never operates.
 func protectedApps() []string {
 	return strings.Split(os.Getenv(protectedAppsEnv), ",")
+}
+
+// protectedTitles reads the window titles a step never operates.
+func protectedTitles() []string {
+	return strings.Split(os.Getenv(protectedTitlesEnv), ",")
 }
 
 // recordedWindow is the application window a pixel turn was recorded on.
@@ -62,6 +81,17 @@ func (v view) region(img *image.RGBA) *image.RGBA {
 // fingerprint hashes what the view shows of an image.
 func (v view) fingerprint(img *image.RGBA) desktop.Fingerprint {
 	return desktop.FingerprintOf(v.region(img))
+}
+
+// still reports whether the view shows the same picture in two captures of
+// the display, but for a few pixels.
+func (v view) still(before, after *image.RGBA) bool {
+	if before.Bounds() != after.Bounds() {
+		return false
+	}
+	region := v.region(before)
+	size := region.Bounds().Size()
+	return desktop.ChangedPixels(region, v.region(after)) <= max(stillPixels, size.X*size.Y/stillShare)
 }
 
 // targetPrint hashes the area around a display position, inside the view.
@@ -162,14 +192,62 @@ func (r *run) findWindow(rec recordedWindow) (image.Rectangle, bool) {
 	return bySize, !bySize.Empty()
 }
 
+// launchFront bounds how long a launch waits for what it opened to come to
+// the front, unless its timeout is shorter, looked at every launchFrontPoll.
+const (
+	launchFront     = 5 * time.Second
+	launchFrontPoll = 100 * time.Millisecond
+)
+
+// awaitLaunched waits, up to wait, until what a launch opened is in front:
+// a window of the application it names, or any window other than the one
+// in front before it. A launch returns before the application comes to the
+// front, and the next operation fits and reads the window in front, which
+// until then is the one a person or another application had there. The
+// application the launch names, or the one a launch naming none brought
+// forward, is then the one the step works in; another application that
+// took the front first is not. A host that did not say which window was in
+// front before, or a launch whose window never comes to the front, goes on
+// as it is. A launch naming none that brings forward a window the step
+// never operates, such as another application's a person had open, does
+// not make that application one the step works in.
+func (r *run) awaitLaunched(ctx context.Context, index int, spec launchSpec, before desktop.WindowID, wait time.Duration) error {
+	if !before.Known() {
+		return nil
+	}
+	app := spec.app()
+	deadline := time.Now().Add(wait)
+	for {
+		w := r.driver.FocusedWindow()
+		named := app != "" && strings.EqualFold(w.App, app)
+		if w.Known() && (named || w.Handle != before.Handle) {
+			if (named && !r.driver.Owned(w)) || (app == "" && !r.offLimits(w)) {
+				r.trustWorkApp(w.App)
+			}
+			if named || app == "" {
+				r.noteWorkApp(w)
+			}
+			return nil
+		}
+		if !time.Now().Before(deadline) {
+			logAction(r.timeline, index, fmt.Sprintf("nothing it opened came to the front within %s", wait))
+			return nil
+		}
+		if err := sleep(ctx, launchFrontPoll); err != nil {
+			return err
+		}
+	}
+}
+
 // fit maximizes the front window when the operation running asks for it.
 // Each window is maximized at most once in a step attempt, so one a person
 // or its application resizes afterwards is left as it is. A window the step
 // never operates, one that cannot be maximized, and one already maximized
 // are left alone. Resizing a window moves what a person may be working on,
-// so it waits for an idle desktop as input does.
+// so it waits for an idle desktop as input does, and a step that does not
+// hold the desktop moves no window.
 func (r *run) fit(ctx context.Context, index int) error {
-	if !r.maximize || r.driver == nil {
+	if !r.maximize || r.driver == nil || r.lease == nil {
 		return nil
 	}
 	if w := r.driver.FocusedWindow(); !r.fits(w) {
@@ -197,27 +275,36 @@ func (r *run) fit(ctx context.Context, index int) error {
 // fits reports a window fit has yet to try: one the system names, that the
 // step may operate, and that this attempt has not tried.
 func (r *run) fits(w desktop.WindowID) bool {
-	return w.Known() && !r.driver.Owned(w) && !r.fitted[w.Handle]
+	return w.Known() && !r.offLimits(w) && !r.fitted[w.Handle]
 }
 
-// elementOwner reports a window the step never operates that an action on
-// an element would reach: the window under the element's centre, where the
-// elements reader finds the element first, or the window in front, where it
-// looks for the element next.
-func (r *run) elementOwner(e desktop.Element) (desktop.WindowID, bool) {
+// elementOffLimits reports a window the step never operates that an action
+// on an element would reach: the window under the element's centre, where
+// the elements reader finds the element first, or the window in front,
+// where it looks for the element next. A step that does not hold the
+// desktop finds the element in its own window, which reach chose among the
+// windows it operates, wherever another window stands.
+func (r *run) elementOffLimits(e desktop.Element) (desktop.WindowID, bool) {
+	if r.lease == nil {
+		return desktop.WindowID{}, false
+	}
 	if !e.Bounds.Empty() {
-		if w := r.driver.WindowAt(elementCentre(e)); r.driver.Owned(w) {
+		if w := r.driver.WindowAt(elementCentre(e)); r.offLimits(w) {
 			return w, true
 		}
 	}
-	if w := r.driver.FocusedWindow(); r.driver.Owned(w) {
+	if w := r.driver.FocusedWindow(); r.offLimits(w) {
 		return w, true
 	}
 	return desktop.WindowID{}, false
 }
 
-// ownedMessage says why the step will not operate a window.
-func ownedMessage(w desktop.WindowID) string {
+// ownedMessage says why the step will not operate a window: it belongs to
+// the application that runs the step, or shows one of its pages.
+func (r *run) ownedMessage(w desktop.WindowID) string {
+	if r.driver.OwnedPage(w) {
+		return fmt.Sprintf("%s is a page of the application that runs this step, which it never operates", describeWindow(w))
+	}
 	return fmt.Sprintf("%q belongs to the application that runs this step, which it never operates", w.Title)
 }
 

@@ -18,8 +18,6 @@ import (
 	"github.com/dagucloud/dagu/v2/internal/eventstore"
 	"github.com/dagucloud/dagu/v2/internal/launcher"
 	"github.com/dagucloud/dagu/v2/internal/opencodehost"
-	"github.com/dagucloud/dagu/v2/internal/persis"
-	persisfile "github.com/dagucloud/dagu/v2/internal/persis/file"
 	fileeventstore "github.com/dagucloud/dagu/v2/internal/persis/file/eventstore"
 	"github.com/dagucloud/dagu/v2/internal/service/coordinator"
 	"github.com/dagucloud/dagu/v2/internal/service/frontend"
@@ -60,8 +58,10 @@ Flags:
   --peer.cert-file string           Path to TLS certificate file for peer connections
   --peer.key-file string            Path to TLS key file for peer connections
   --peer.client-ca-file string      Path to CA certificate file for client verification (mTLS)
-  --peer.insecure                   Use insecure connection (h2c) instead of TLS
+  --peer.insecure                   Calls to a coordinator: true h2c; false TLS only; unset built-in TLS when its CA is known, else h2c
   --peer.skip-tls-verify            Skip TLS certificate verification (insecure)
+  --peer.ca-cert-file string        Path to the peer CA certificate
+  --peer.ca-key-file string         Path to the private key of --peer.ca-cert-file
 
 Example:
   # Default mode (coordinator enabled)
@@ -84,6 +84,7 @@ This process runs continuously in the foreground until terminated.
 
 var startAllFlags = []commandLineFlag{
 	dagsFlag,
+	projectsDirFlag,
 	hostFlag,
 	portFlag,
 	coordinatorHostFlag,
@@ -95,6 +96,8 @@ var startAllFlags = []commandLineFlag{
 	peerKeyFileFlag,
 	peerClientCAFileFlag,
 	peerSkipTLSVerifyFlag,
+	peerCACertFileFlag,
+	peerCAKeyFileFlag,
 }
 
 // runStartAll starts the scheduler, web server, resource monitoring service, and optionally
@@ -107,6 +110,12 @@ func runStartAll(ctx *Context, _ []string) error {
 		ctx.Config.Paths.DAGsDir = dagsDir
 	}
 
+	// The services read the executable they launch runs with when they are
+	// built, so this comes first.
+	if err := launchRunsOutsideService(ctx); err != nil {
+		logger.Warn(ctx, "Runs will stop with the Windows service", tag.Error(err))
+	}
+
 	// Create a context that will be cancelled on interrupt signal.
 	// This must be created BEFORE server initialization so auth provider init can be cancelled.
 	// SIGHUP and SIGQUIT end start-all as they end a standalone scheduler, so
@@ -115,14 +124,11 @@ func runStartAll(ctx *Context, _ []string) error {
 	defer stop()
 
 	// Create a signal-aware context for services (used for auth init and all service operations)
-	serviceCtx := ctx.WithContext(ctx.withSignalPropagation(signalCtx))
-	if _, err := persisfile.NewDAGSettingsStore(
-		serviceCtx.Config,
-		serviceCtx.backend.Collection(persis.CollectionDAGSettings),
-	); err != nil {
+	serviceCtx := ctx.WithContext(ctx.withRunRegistry(signalCtx))
+	if _, err := serviceCtx.settings.DAGSettingsStore(); err != nil {
 		return fmt.Errorf("failed to initialize DAG settings store: %w", err)
 	}
-	stores, err := frontendfile.NewStores(serviceCtx, serviceCtx.Config, serviceCtx.backend)
+	stores, err := frontendfile.NewStores(serviceCtx, serviceCtx.Config, serviceCtx.serverStores, serviceCtx.settings)
 	if err != nil {
 		return err
 	}
@@ -131,7 +137,7 @@ func runStartAll(ctx *Context, _ []string) error {
 	var collector func(context.Context)
 	if stores.Event != nil {
 		eventCollector, err := fileeventstore.NewCollector(
-			serviceCtx.Config.Paths.EventStoreDir,
+			serviceCtx.settings.Paths.EventStoreDir,
 			serviceCtx.Config.EventStore.RetentionDays,
 			fileeventstore.WithDedupeCacheBytes(serviceCtx.Config.Cache.Limits().EventStoreBytes),
 		)
@@ -166,6 +172,25 @@ func runStartAll(ctx *Context, _ []string) error {
 		}
 	}()
 
+	warnTestNamedDAGs(serviceCtx)
+
+	// The coordinator publishes its CA certificate before the scheduler and
+	// the server build their clients, so their start transport is built-in
+	// TLS. They dial it only once it registers, which it does with built-in
+	// TLS.
+	var peerCA preparedPeerCA
+	if ctx.Config.Coordinator.Enabled {
+		if peerCA, err = prepareCoordinatorPeerCA(serviceCtx, ctx.Config); err != nil {
+			return fmt.Errorf("failed to initialize coordinator: %w", err)
+		}
+	}
+	servicesStarting := false
+	defer func() {
+		if !servicesStarting {
+			peerCA.unpublish()
+		}
+	}()
+
 	// Initialize all services using the signal-aware context
 	scheduler, err := newScheduler(serviceCtx, schedulerDeps)
 	if err != nil {
@@ -185,6 +210,7 @@ func runStartAll(ctx *Context, _ []string) error {
 		frontend.WithoutNotificationMonitors(),
 	}
 	serverOpts = append(serverOpts, frontend.WithOnReady(printStartupBanner(serviceCtx, stores.AuthSetupRequired)))
+	serverOpts = append(serverOpts, serviceCtx.followServedProjects(serviceCtx)...)
 
 	// Use serviceCtx so auth initialization can respond to termination signals
 	server, err := newServer(serviceCtx, resourceService, stores, serverOpts...)
@@ -196,14 +222,20 @@ func runStartAll(ctx *Context, _ []string) error {
 	var coord *coordinator.Service
 	if ctx.Config.Coordinator.Enabled {
 		var err error
-		coord, _, err = newCoordinator(serviceCtx, stores.Secret, stores.Profile)
+		// The coordinator shares the server's inventory, so a change through
+		// the server reaches it at once.
+		coord, _, err = newCoordinator(serviceCtx, peerCA, stores.Secret, stores.Profile, stores.Inventory, stores.HostKeys)
 		if err != nil {
 			return fmt.Errorf("failed to initialize coordinator: %w", withPortInUseHint(err, coordinatorPortInUseHint))
 		}
 		coord.DisableHealthServer()
+		// The server and the scheduler dial this coordinator with the same
+		// peer settings.
+		warnPeerClientAuth(serviceCtx, ctx.Config.Core.Peer)
 	} else {
 		logger.Info(serviceCtx, "Coordinator disabled via configuration")
 	}
+	logPeerTransport(serviceCtx, "start-all", ctx.Config)
 
 	// Persist monitor boundaries before any bundled service can emit DAG-run events.
 	if err := scheduler.BootstrapMonitors(serviceCtx); err != nil {
@@ -214,6 +246,7 @@ func runStartAll(ctx *Context, _ []string) error {
 	if err := resourceService.Start(serviceCtx); err != nil {
 		return fmt.Errorf("failed to start resource service: %w", err)
 	}
+	servicesStarting = true
 
 	// WaitGroup to track all services
 	var wg sync.WaitGroup
@@ -239,6 +272,7 @@ func runStartAll(ctx *Context, _ []string) error {
 	if coord != nil {
 		wg.Go(func() {
 			if err := coord.Start(serviceCtx.WithEventSource(eventstore.SourceServiceCoordinator)); err != nil {
+				peerCA.unpublish()
 				select {
 				case errCh <- fmt.Errorf("coordinator failed: %w", err):
 				default:
@@ -281,7 +315,7 @@ func runStartAll(ctx *Context, _ []string) error {
 	var received os.Signal
 	_ = errors.As(context.Cause(signalCtx), &received)
 	// Capture the signal before scheduler.Stop cancels its service context.
-	runsDone := launcher.PropagateSignal(serviceCtx, received)
+	runsDone := launcher.StopRuns(serviceCtx, received, serviceCtx.Config.SignalHandling.DrainTimeout)
 	stop() // Let a second SIGINT end graceful shutdown; SIGTERM stays absorbed.
 
 	// Stop all services gracefully
@@ -321,5 +355,5 @@ func runStartAll(ctx *Context, _ []string) error {
 		logger.Error(ctx, "Timeout waiting for services to stop")
 	}
 
-	return firstErr
+	return restartExit(firstErr)
 }

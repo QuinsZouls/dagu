@@ -27,8 +27,10 @@ import (
 	"github.com/dagucloud/dagu/v2/internal/cmn/logger"
 	"github.com/dagucloud/dagu/v2/internal/cmn/logger/tag"
 	"github.com/dagucloud/dagu/v2/internal/dagrun"
+	"github.com/dagucloud/dagu/v2/internal/ir"
 	"github.com/dagucloud/dagu/v2/internal/persis"
 	"github.com/dagucloud/dagu/v2/internal/persis/file/dagrun/dagrunindex"
+	"github.com/dagucloud/dagu/v2/internal/persis/file/runpath"
 )
 
 // DataRoot manages the directory structure for run history data.
@@ -37,11 +39,12 @@ import (
 type DataRoot struct {
 	dirlock.DirLock // Directory lock for concurrent access
 
-	baseDir     string // Base directory for all DAGs
-	artifactDir string // Trusted root for artifact cleanup
-	prefix      string // Sanitized prefix for directory names
-	dagRunsDir  string // Path to the dag-runs directory
-	globPattern string // Pattern for finding run directories
+	baseDir     string         // Base directory for all DAGs
+	artifactDir string         // Trusted root for artifact cleanup
+	paths       runpath.Mapper // How run records store their paths
+	prefix      string         // Sanitized prefix for directory names
+	dagRunsDir  string         // Path to the dag-runs directory
+	globPattern string         // Pattern for finding run directories
 }
 
 // NewDataRoot creates a new DataRoot instance for managing a DAG's run history.
@@ -60,7 +63,7 @@ func NewDataRoot(baseDir, dagName string) DataRoot {
 // NewDataRootWithArtifactDir creates a new DataRoot with an explicit trusted artifact root.
 func NewDataRootWithArtifactDir(baseDir, dagName, artifactDir string) DataRoot {
 	root := DataRoot{baseDir: baseDir, artifactDir: artifactDir}
-	root.prefix = dagDirName(dagName)
+	root.prefix = existingDAGDirName(baseDir, dagName)
 	root.dagRunsDir = filepath.Join(baseDir, root.prefix, "dag-runs")
 	root.globPattern = filepath.Join(root.dagRunsDir, "*", "*", "*", DAGRunDirPrefix+"*")
 	root.DirLock = dirlock.New(root.dagRunsDir, &dirlock.LockOptions{
@@ -72,17 +75,45 @@ func NewDataRootWithArtifactDir(baseDir, dagName, artifactDir string) DataRoot {
 }
 
 func dagDirName(dagName string) string {
-	base := filepath.Base(dagName)
-	if fileutil.IsYAMLFile(dagName) {
-		base = strings.TrimSuffix(base, filepath.Ext(dagName))
-	}
-
+	base := dagDirBase(dagName)
 	name := fileutil.SafeName(base)
 	if name == base {
 		return name
 	}
 	hash := sha256.Sum256([]byte(dagName))
 	return name + "-" + hex.EncodeToString(hash[:])[:4]
+}
+
+// existingDAGDirName returns the directory in dir that holds a DAG's data.
+// Earlier versions kept a Windows device name such as con as written, which
+// Windows 11 stores, so a directory under that name is still used.
+func existingDAGDirName(dir, dagName string) string {
+	name := dagDirName(dagName)
+	if base := dagDirBase(dagName); fileutil.SafeNameEscapesDevice(base) {
+		return fileutil.ExistingName(dir, name, base)
+	}
+	return name
+}
+
+func dagDirBase(dagName string) string {
+	base := filepath.Base(dagName)
+	if fileutil.IsYAMLFile(dagName) {
+		base = strings.TrimSuffix(base, filepath.Ext(dagName))
+	}
+	return base
+}
+
+// dagDirNames returns the names of the directories that hold the runs of the
+// DAGs, so that a list can leave a DAG out without reading its runs.
+func dagDirNames(names []string) map[string]struct{} {
+	dirs := make(map[string]struct{}, len(names))
+	for _, name := range names {
+		dirs[dagDirName(name)] = struct{}{}
+		if base := dagDirBase(name); fileutil.SafeNameEscapesDevice(base) {
+			dirs[base] = struct{}{}
+		}
+	}
+	return dirs
 }
 
 const dagRunTimestampLen = len("20060102_150405Z")
@@ -122,7 +153,7 @@ func (dr *DataRoot) FindByDAGRunID(ctx context.Context, dagRunID string) (*DAGRu
 					return nil, err
 				}
 				dayPath := filepath.Join(monthPath, day)
-				run, err := findDAGRunInDay(ctx, dayPath, dagRunID, dr.artifactDir)
+				run, err := findDAGRunInDay(ctx, dayPath, dagRunID, dr.artifactDir, dr.paths)
 				if err != nil {
 					return nil, fmt.Errorf("failed to scan day directory %s: %w", dayPath, err)
 				}
@@ -136,8 +167,8 @@ func (dr *DataRoot) FindByDAGRunID(ctx context.Context, dagRunID string) (*DAGRu
 	return nil, fmt.Errorf("%w: %s", dagrun.ErrDAGRunIDNotFound, dagRunID)
 }
 
-func findDAGRunInDay(ctx context.Context, dayPath, dagRunID, artifactDir string) (*DAGRun, error) {
-	entries, err := fileutil.ReadDir(dayPath)
+func findDAGRunInDay(ctx context.Context, dayPath, dagRunID, artifactDir string, paths runpath.Mapper) (*DAGRun, error) {
+	entries, err := readDirUnsorted(dayPath)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
 	}
@@ -145,20 +176,38 @@ func findDAGRunInDay(ctx context.Context, dayPath, dagRunID, artifactDir string)
 		return nil, err
 	}
 
-	for _, entry := range slices.Backward(entries) {
+	// Matching names differ only in their creation time, a fixed-width
+	// timestamp, so the greatest name is the newest run with this ID.
+	var newest string
+	for _, entry := range entries {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		if !entry.IsDir() {
+		if !entry.IsDir() || !isMatchingDAGRunDir(entry.Name(), dagRunID) {
 			continue
 		}
-		if !isMatchingDAGRunDir(entry.Name(), dagRunID) {
-			continue
-		}
-		return newDAGRun(filepath.Join(dayPath, entry.Name()), artifactDir)
+		newest = max(newest, entry.Name())
 	}
+	if newest == "" {
+		return nil, nil
+	}
+	return newDAGRun(filepath.Join(dayPath, newest), artifactDir, paths)
+}
 
-	return nil, nil
+// readDirUnsorted lists a directory in the order the file system returns it,
+// so a scan that does not depend on order skips sorting a large day. A
+// transient Windows error falls back to fileutil.ReadDir, which retries it.
+func readDirUnsorted(dir string) ([]os.DirEntry, error) {
+	f, err := fileutil.Open(dir)
+	if err != nil {
+		return nil, err
+	}
+	entries, err := f.ReadDir(-1)
+	_ = f.Close()
+	if fileutil.IsTransientFileError(err) {
+		return fileutil.ReadDir(dir)
+	}
+	return entries, err
 }
 
 func isMatchingDAGRunDir(dirName, dagRunID string) bool {
@@ -222,6 +271,9 @@ func (dr *DataRoot) LatestAfter(ctx context.Context, cutoff persis.TimeInUTC) (*
 // CreateDAGRun creates a new dag-run directory with the specified timestamp and ID.
 // The directory structure follows the pattern: year/month/day/run-YYYYMMDD_HHMMSS_dagRunID
 func (dr *DataRoot) CreateDAGRun(ts persis.TimeInUTC, dagRunID string) (*DAGRun, error) {
+	if err := ir.ValidateDAGRunID(dagRunID); err != nil {
+		return nil, fmt.Errorf("invalid dag-run ID: %w", err)
+	}
 	dirName := DAGRunDirPrefix + formatDAGRunTimestamp(ts) + "_" + dagRunID
 	dir := filepath.Join(dr.dagRunsDir, ts.Format("2006"), ts.Format("01"), ts.Format("02"), dirName)
 
@@ -229,7 +281,7 @@ func (dr *DataRoot) CreateDAGRun(ts persis.TimeInUTC, dagRunID string) (*DAGRun,
 		return nil, fmt.Errorf("failed to create directory %s: %w", dir, err)
 	}
 
-	return newDAGRun(dir, dr.artifactDir)
+	return newDAGRun(dir, dr.artifactDir, dr.paths)
 }
 
 // Exists checks if the dag-runs directory exists in the file system.
@@ -529,7 +581,7 @@ SCAN:
 				if indexEntries != nil && len(indexEntries) == dagRunDirCount {
 					for _, ie := range indexEntries {
 						runPath := filepath.Join(dayPath, ie.DagRunDir)
-						run, err := newDAGRun(runPath, dr.artifactDir)
+						run, err := newDAGRun(runPath, dr.artifactDir, dr.paths)
 						if err != nil {
 							continue
 						}
@@ -555,7 +607,7 @@ SCAN:
 					}
 
 					if errs := processFilesParallel(files, func(filePath string) error {
-						run, err := newDAGRun(filePath, dr.artifactDir)
+						run, err := newDAGRun(filePath, dr.artifactDir, dr.paths)
 						if err != nil {
 							logger.Debug(ctx, "Failed to create run from file",
 								tag.File(filePath),
@@ -640,7 +692,7 @@ YEAR_LOOP:
 
 	var result []*DAGRun
 	for _, f := range founds {
-		run, err := newDAGRun(f, dr.artifactDir)
+		run, err := newDAGRun(f, dr.artifactDir, dr.paths)
 		if err != nil {
 			continue
 		}
@@ -783,6 +835,9 @@ func summaryFromIndexEntry(ie dagrunindex.Entry) *DAGRunSummary {
 		ProcGroup:            ie.ProcGroup,
 		DefinitionID:         ie.DefinitionID,
 		ArchiveDir:           ie.ArchiveDir,
+		BackfillID:           ie.BackfillID,
+		RetryDisabled:        ie.RetryDisabled,
+		Dates:                ie.Dates,
 	}
 }
 

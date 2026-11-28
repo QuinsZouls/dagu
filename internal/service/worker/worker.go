@@ -4,6 +4,7 @@
 package worker
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -12,6 +13,7 @@ import (
 	"math"
 	"os"
 	"runtime"
+	"slices"
 	"sync"
 	"syscall"
 	"time"
@@ -22,10 +24,14 @@ import (
 	"github.com/dagucloud/dagu/v2/internal/cmn/logger/tag"
 	"github.com/dagucloud/dagu/v2/internal/cmn/stringutil"
 	"github.com/dagucloud/dagu/v2/internal/dagrun"
+	"github.com/dagucloud/dagu/v2/internal/dispatch"
+	"github.com/dagucloud/dagu/v2/internal/ir"
 	"github.com/dagucloud/dagu/v2/internal/opencodehost"
+	"github.com/dagucloud/dagu/v2/internal/proto/convert"
 	"github.com/dagucloud/dagu/v2/internal/runtime/builtin/sql"
 	"github.com/dagucloud/dagu/v2/internal/service/coordinator"
 	"github.com/dagucloud/dagu/v2/internal/service/healthcheck"
+	"github.com/dagucloud/dagu/v2/internal/service/resource"
 	"github.com/dagucloud/dagu/v2/internal/serviceregistry"
 	coordinatorv1 "github.com/dagucloud/dagu/v2/proto/coordinator/v1"
 )
@@ -39,6 +45,10 @@ type Worker struct {
 	labels         map[string]string
 	labelErr       error
 	cfg            *config.Config
+	// host names the machine the worker runs on; empty when unknown.
+	host string
+	// machine samples that machine for heartbeats; nil sends no sample.
+	machine Machine
 
 	// For tracking poller states and heartbeats
 	pollersMu    sync.Mutex
@@ -85,9 +95,27 @@ const (
 	ownerHeartbeatTimeout        = dagrun.DefaultStaleLeaseThreshold
 )
 
+// Machine samples the resources of the machine a worker runs on, or of its
+// container when that has limits.
+type Machine interface {
+	// Since returns the latest sample with CPU use averaged, and its peak
+	// taken, over the samples after since; false before a sample.
+	Since(since time.Time) (resource.Sample, bool)
+}
+
+// machineCPUWindow is how far back a heartbeat averages the machine's CPU
+// use.
+const machineCPUWindow = time.Minute
+
 // SetHandler sets a custom task executor for testing or custom execution logic
 func (w *Worker) SetHandler(executor TaskHandler) {
 	w.handler = executor
+}
+
+// SetMachine makes heartbeats carry the latest sample of the worker's
+// machine. Call it before Start.
+func (w *Worker) SetMachine(machine Machine) {
+	w.machine = machine
 }
 
 // SetAfterTaskAckHook installs a hook that runs after a task claim has been
@@ -107,13 +135,13 @@ func NewWorker(
 	labels map[string]string,
 	cfg *config.Config,
 ) *Worker {
+	host, err := os.Hostname()
+	if err != nil {
+		host = ""
+	}
 	// Generate default worker ID if not provided
 	if workerID == "" {
-		hostname, err := os.Hostname()
-		if err != nil {
-			hostname = "unknown"
-		}
-		workerID = fmt.Sprintf("%s@%d", hostname, os.Getpid())
+		workerID = fmt.Sprintf("%s@%d", cmp.Or(host, "unknown"), os.Getpid())
 	}
 
 	healthPort := 0
@@ -131,6 +159,7 @@ func NewWorker(
 		labels:         labels,
 		labelErr:       labelErr,
 		cfg:            cfg,
+		host:           host,
 		runningTasks:   make(map[string]*runningTaskState),
 		pollerTasks:    make(map[string]string),
 		cancelFuncs:    make(map[string]context.CancelFunc),
@@ -257,10 +286,30 @@ func (w *Worker) Start(ctx context.Context) (err error) {
 	return nil
 }
 
+// workerLabels applies the label rules to the configured labels and adds the
+// built-in platform labels. Keys and values are lowercased and a label with no
+// value is kept. The error names every label that breaks the rules.
 func workerLabels(configured map[string]string) (map[string]string, error) {
-	labels := maps.Clone(configured)
-	if labels == nil {
-		labels = make(map[string]string, 2)
+	labels := make(map[string]string, len(configured)+2)
+	var errs []error
+	for _, key := range slices.Sorted(maps.Keys(configured)) {
+		// Validate the label as configured, so a key holding "=" fails instead
+		// of being reparsed as key=value.
+		configuredLabel := ir.Label{Key: key, Value: configured[key]}
+		text := configuredLabel.String()
+		if err := ir.ValidateLabel(configuredLabel); err != nil {
+			errs = append(errs, fmt.Errorf("worker label %q: %w", text, err))
+			continue
+		}
+		label := ir.ParseLabel(text)
+		if _, ok := labels[label.Key]; ok {
+			errs = append(errs, fmt.Errorf("worker label %q: key %q is set more than once", text, label.Key))
+			continue
+		}
+		labels[label.Key] = label.Value
+	}
+	if len(errs) > 0 {
+		return nil, errors.Join(errs...)
 	}
 	for _, platform := range []struct {
 		key   string
@@ -368,9 +417,10 @@ const (
 	stopCleanupTimeout = 5 * time.Second
 )
 
-// Stop gracefully shuts down the worker. It stops polling, sends SIGTERM to
-// running tasks and waits until they finish their cleanup window and lifecycle
-// handlers, or until ctx is done. Without a deadline on ctx, Stop can wait
+// Stop gracefully shuts down the worker. It stops polling, waits up to
+// signal_handling.drain_timeout for running tasks to finish, then sends
+// SIGTERM to those left and waits until they finish their cleanup window and
+// lifecycle handlers, or until ctx is done. Without a deadline on ctx, Stop can wait
 // indefinitely for a task that does not exit. When ctx is done first, Stop
 // cancels the remaining tasks, waits up to stopCanceledRunsTimeout for them to
 // exit, then up to stopCleanupTimeout to release its resources.
@@ -385,6 +435,7 @@ func (w *Worker) Stop(ctx context.Context) error {
 		if w.stopPolling != nil {
 			w.stopPolling()
 		}
+		w.drain(ctx)
 		w.signalRunningTasks(syscall.SIGTERM)
 		if w.pollersDone != nil {
 			select {
@@ -453,6 +504,33 @@ func (w *Worker) Stop(ctx context.Context) error {
 	})
 
 	return err
+}
+
+// drain waits up to signal_handling.drain_timeout, or until ctx is done, for
+// the running tasks to finish without a signal.
+func (w *Worker) drain(ctx context.Context) {
+	if w.cfg == nil || w.cfg.SignalHandling.DrainTimeout <= 0 || w.pollersDone == nil {
+		return
+	}
+	select {
+	case <-w.pollersDone:
+		return
+	default:
+	}
+	timeout := w.cfg.SignalHandling.DrainTimeout
+	logger.Info(ctx, "Worker waiting for running tasks to finish",
+		tag.WorkerID(w.id),
+		slog.Duration("timeout", timeout),
+	)
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-w.pollersDone:
+		logger.Info(ctx, "Worker tasks finished", tag.WorkerID(w.id))
+	case <-timer.C:
+		logger.Warn(ctx, "Worker tasks still running after the drain timeout", tag.WorkerID(w.id))
+	case <-ctx.Done():
+	}
 }
 
 // liveStopContext returns ctx while it is live. Once ctx is done, it returns a
@@ -803,6 +881,12 @@ func (w *Worker) sendHeartbeat(ctx context.Context) error {
 			BusyPollers:  busyCount32,
 			RunningTasks: runningTasks,
 		},
+		Host:    w.host,
+		Machine: convert.MachineSampleToProto(w.machineSample()),
+		Version: config.Version,
+		// The remote task handler asks the coordinator for connection
+		// tokens, so the worker may run a DAG that declares connections.
+		ConnectionTokens: true,
 	}
 
 	resp, err := w.coordinatorCli.Heartbeat(ctx, req)
@@ -816,6 +900,40 @@ func (w *Worker) sendHeartbeat(ctx context.Context) error {
 	}
 
 	return nil
+}
+
+// machineSample is the worker's machine as a heartbeat reports it, with CPU
+// use over the last machineCPUWindow; nil without a sampler or before its
+// first sample.
+func (w *Worker) machineSample() *dispatch.MachineSample {
+	if w.machine == nil {
+		return nil
+	}
+	sample, ok := w.machine.Since(time.Now().Add(-machineCPUWindow))
+	if !ok {
+		return nil
+	}
+	out := &dispatch.MachineSample{
+		CPUs:           sample.CPUs,
+		CPULimit:       sample.CPULimit,
+		CPUPercent:     sample.CPUPercent,
+		CPUPeakPercent: sample.CPUPeak,
+		Memory:         machineUsageOf(sample.Memory),
+		Disk:           machineUsageOf(sample.Disk),
+		LogDisk:        machineUsageOf(sample.LogDisk),
+	}
+	if l := sample.Load; l != nil {
+		out.Load = &dispatch.MachineLoad{Load1: l.Load1, Load5: l.Load5, Load15: l.Load15}
+	}
+	return out
+}
+
+func machineUsageOf(u *resource.Usage) *dispatch.MachineUsage {
+	if u == nil {
+		return nil
+	}
+	return &dispatch.MachineUsage{UsedPercent: u.UsedPercent, UsedBytes: u.UsedBytes, TotalBytes: u.TotalBytes,
+		Limited: u.Limited, InodesUsedPercent: u.InodesUsedPercent}
 }
 
 // runSignal forwards a worker shutdown signal to the run started for a task.

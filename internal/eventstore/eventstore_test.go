@@ -98,6 +98,7 @@ func TestNewDAGRunEventEmbedsDAGRunSnapshot(t *testing.T) {
 		ProcGroup:      "priority-high",
 		Status:         ir.Failed,
 		TriggerType:    ir.TriggerTypeWebhook,
+		BackfillID:     "bf123456",
 		Error:          "boom",
 		Log:            "/tmp/run.log",
 		QueuedAt:       "2026-04-01T09:00:00Z",
@@ -110,9 +111,11 @@ func TestNewDAGRunEventEmbedsDAGRunSnapshot(t *testing.T) {
 		},
 		Nodes: []*ir.Node{
 			{
-				Step:   ir.Step{Name: "fetch"},
-				Status: ir.NodeFailed,
-				Error:  "node boom",
+				Step:       ir.Step{Name: "fetch"},
+				Status:     ir.NodeFailed,
+				StartedAt:  "2026-04-01T09:01:00Z",
+				FinishedAt: "2026-04-01T09:01:30Z",
+				Error:      "node boom",
 				StatusDetails: []ir.NodeStatusDetail{
 					{Label: "customer-a", Status: ir.NodeFailed},
 				},
@@ -157,6 +160,7 @@ func TestNewDAGRunEventEmbedsDAGRunSnapshot(t *testing.T) {
 	assert.Equal(t, status.ProcGroup, restored.ProcGroup)
 	assert.Equal(t, status.Status, restored.Status)
 	assert.Equal(t, status.TriggerType, restored.TriggerType)
+	assert.Equal(t, status.BackfillID, restored.BackfillID, "notices and incidents leave backfill runs out by it")
 	assert.Equal(t, status.Error, restored.Error)
 	assert.Equal(t, status.Log, restored.Log)
 	assert.Equal(t, status.StartedAt, restored.StartedAt)
@@ -167,6 +171,8 @@ func TestNewDAGRunEventEmbedsDAGRunSnapshot(t *testing.T) {
 	assert.Equal(t, "fetch", restored.Nodes[0].Step.Name)
 	assert.Equal(t, ir.NodeFailed, restored.Nodes[0].Status)
 	assert.Equal(t, "node boom", restored.Nodes[0].Error)
+	assert.Equal(t, status.Nodes[0].StartedAt, restored.Nodes[0].StartedAt)
+	assert.Equal(t, status.Nodes[0].FinishedAt, restored.Nodes[0].FinishedAt)
 	assert.Equal(t, status.Nodes[0].StatusDetails, restored.Nodes[0].StatusDetails)
 	require.NotNil(t, restored.OnFailure)
 	assert.Equal(t, "notify", restored.OnFailure.Step.Name)
@@ -427,4 +433,14 @@ func TestLegacyNodeLogPaths(t *testing.T) {
 	if (*DAGRunNodeSnapshot)(nil).Node() != nil || newDAGRunNodeSnapshot(nil) != nil {
 		t.Fatal("nil snapshot changed")
 	}
+}
+
+func TestIsServiceDAGEvent(t *testing.T) {
+	t.Parallel()
+
+	assert.False(t, IsServiceDAGEvent(nil))
+	assert.False(t, IsServiceDAGEvent(&Event{}))
+	assert.False(t, IsServiceDAGEvent(&Event{Data: map[string]any{ServiceDAGDataKey: false}}))
+	assert.False(t, IsServiceDAGEvent(&Event{Data: map[string]any{ServiceDAGDataKey: "true"}}))
+	assert.True(t, IsServiceDAGEvent(&Event{Data: map[string]any{ServiceDAGDataKey: true}}))
 }

@@ -121,7 +121,7 @@ func (w *referenceFieldWalker) walkStep(path string, step ir.Step) {
 		w.add(base.withPathValue(fieldPath, arg).withField(cmnvalue.StepShellField(fieldPath)))
 	}
 
-	w.walkStringLeaves(path+".with", step.ExecutorConfig.Config, base.withField(cmnvalue.ExecutorConfigField(path+".with")))
+	w.walkStringLeaves(path+".with", step.ExecutorConfig.Config, base.withField(registry.ConfigField(step, path+".with")))
 	if step.HumanTask != nil {
 		fieldPath := path + ".with.prompt"
 		w.add(base.withPathValue(fieldPath, step.HumanTask.Prompt).withField(cmnvalue.WorkflowField(fieldPath)))
@@ -380,6 +380,7 @@ func (w *referenceFieldWalker) walkSSH(path string, cfg *ir.SSHConfig, base Refe
 	add(path+".port", cfg.Port)
 	add(path+".key", cfg.Key)
 	add(path+".password", cfg.Password)
+	add(path+".passphrase", cfg.Passphrase)
 	add(path+".known_host_file", cfg.KnownHostFile)
 	add(path+".shell", cfg.Shell)
 	for _, arg := range cfg.ShellArgs {
@@ -391,6 +392,7 @@ func (w *referenceFieldWalker) walkSSH(path string, cfg *ir.SSHConfig, base Refe
 		add(path+".bastion.user", cfg.Bastion.User)
 		add(path+".bastion.key", cfg.Bastion.Key)
 		add(path+".bastion.password", cfg.Bastion.Password)
+		add(path+".bastion.passphrase", cfg.Bastion.Passphrase)
 	}
 }
 
@@ -410,11 +412,11 @@ func (w *referenceFieldWalker) walkStringLeaves(path string, raw any, base Refer
 		}
 	case map[string]any:
 		for _, key := range sortedStringKeys(value) {
-			w.walkStringLeaves(path+"."+key, value[key], base)
+			w.walkStringLeaves(path+"."+key, value[key], base.withField(base.Field.Key(key)))
 		}
 	case map[string]string:
 		for _, key := range sortedStringKeys(value) {
-			w.add(base.withPathValue(path+"."+key, value[key]))
+			w.add(base.withField(base.Field.Key(key)).withPathValue(path+"."+key, value[key]))
 		}
 	default:
 		w.walkReflectStringLeaves(path, raw, base)

@@ -52,6 +52,9 @@ type parallelExecutor struct {
 	isCanceled atomic.Bool
 	cancel     chan struct{}
 	cancelOnce sync.Once
+
+	// nodes is set for a step with nodes, which runs one child per node.
+	nodes *nodeDispatch
 }
 
 type scheduledAttempt struct {
@@ -100,11 +103,15 @@ func newParallelExecutor(
 }
 
 func (e *parallelExecutor) Run(ctx context.Context) error {
+	defer e.recordNodeRuns(ctx)()
 	if len(e.runParamsList) == 0 {
 		return fmt.Errorf("no sub DAG runs to execute")
 	}
 	if e.cancelled() {
 		return errParallelCancelled
+	}
+	if err := e.checkNodeChild(ctx); err != nil {
+		return err
 	}
 
 	runCtx, runCancel := context.WithCancel(ctx)
@@ -125,10 +132,14 @@ func (e *parallelExecutor) Run(ctx context.Context) error {
 		e.lock.Unlock()
 	}()
 
+	childTag := tag.Step(e.step.Name)
+	if e.step.SubDAG != nil {
+		childTag = tag.SubDAG(e.step.SubDAG.Name)
+	}
 	logger.Info(ctx, "Starting parallel execution",
 		slog.Int("total", len(e.runParamsList)),
 		slog.Int("max-concurrent", e.maxConcurrent),
-		tag.SubDAG(e.step.SubDAG.Name),
+		childTag,
 	)
 
 	pending := make([]scheduledAttempt, 0, len(e.runParamsList))
@@ -139,11 +150,19 @@ func (e *parallelExecutor) Run(ctx context.Context) error {
 	targeted = targeted && hop.Step == e.step.Name
 	targetFound := false
 	for _, params := range e.runParamsList {
-		attempt := scheduledAttempt{runParams: params}
+		attempt := scheduledAttempt{runParams: params, reuse: !targeted && e.reusesNode(params.RunID)}
 		if targeted {
 			if params.RunID == hop.RunID {
-				attempt.stepName = path.NextStep()
-				attempt.retryPath = path.Advance()
+				switch path.NextLeaf() {
+				case dagrun.RetryLeafResume:
+					// A plain attempt continues the existing child run from
+					// its checkpoint.
+				case dagrun.RetryLeafReuse:
+					attempt.reuse = true
+				default:
+					attempt.stepName = path.NextStep()
+					attempt.retryPath = path.Advance()
+				}
 				targetFound = true
 			} else {
 				attempt.reuse = true
@@ -163,6 +182,11 @@ func (e *parallelExecutor) Run(ctx context.Context) error {
 		if e.cancelled() {
 			return errParallelCancelled
 		}
+		// A targeted retry starts no new node: it reuses the other nodes'
+		// results and reruns the one it names, whatever the reused ones were.
+		if !targeted && e.startsNoMoreNodes() {
+			pending = e.dropUnstartedNodes(pending)
+		}
 
 		now := time.Now()
 
@@ -181,6 +205,7 @@ func (e *parallelExecutor) Run(ctx context.Context) error {
 			delete(pendingSet, pendingAttemptKey(attempt))
 			busyRuns[attempt.runParams.RunID] = struct{}{}
 			inFlight++
+			e.noteNodeStart(attempt.runParams.RunID)
 
 			go func(a scheduledAttempt) {
 				res, err := e.runAttempt(runCtx, &a)
@@ -214,7 +239,6 @@ func (e *parallelExecutor) Run(ctx context.Context) error {
 				e.results[res.attempt.runParams.RunID] = res.result
 				e.lock.Unlock()
 			}
-
 			if res.err != nil && !e.cancelled() {
 				logger.Error(ctx, "Sub DAG execution failed",
 					tag.SubRunID(res.attempt.runParams.RunID),
@@ -223,9 +247,12 @@ func (e *parallelExecutor) Run(ctx context.Context) error {
 			}
 
 			if e.cancelled() {
+				e.noteNodeFinish(res.attempt.runParams.RunID, res.result, 0)
 				continue
 			}
+			e.noteNodeResult(res)
 
+			retries := 0
 			if res.result != nil && len(res.result.PendingStepRetries) > 0 {
 				scheduledAt := time.Now()
 				for _, retry := range res.result.PendingStepRetries {
@@ -241,10 +268,16 @@ func (e *parallelExecutor) Run(ctx context.Context) error {
 					}
 					pending = append(pending, next)
 					pendingSet[key] = struct{}{}
+					retries++
 				}
 			} else if res.err != nil && !errors.Is(res.err, errParallelCancelled) && !errors.Is(res.err, context.Canceled) {
-				e.errors = append(e.errors, fmt.Errorf("sub DAG %s failed: %w", res.attempt.runParams.RunID, res.err))
+				if e.nodes != nil {
+					e.errors = append(e.errors, fmt.Errorf("node %s failed: %w", res.attempt.runParams.Node, res.err))
+				} else {
+					e.errors = append(e.errors, fmt.Errorf("sub DAG %s failed: %w", res.attempt.runParams.RunID, res.err))
+				}
 			}
+			e.noteNodeFinish(res.attempt.runParams.RunID, res.result, retries)
 
 		case <-e.cancel:
 			if timer != nil {
@@ -283,6 +316,9 @@ func (e *parallelExecutor) Run(ctx context.Context) error {
 				return fmt.Errorf("parallel execution cancelled")
 			}
 		}
+		if e.nodes != nil {
+			return fmt.Errorf("%d of %d node(s) failed; first: %v", len(e.errors), len(e.runParamsList), e.errors[0])
+		}
 		return fmt.Errorf("parallel execution failed with %d errors: %v", len(e.errors), e.errors[0])
 	}
 
@@ -298,6 +334,9 @@ func (e *parallelExecutor) Run(ctx context.Context) error {
 	e.lock.Unlock()
 
 	if failedCount > 0 {
+		if e.nodes != nil {
+			return fmt.Errorf("%d of %d node(s) failed", failedCount, len(e.runParamsList))
+		}
 		return fmt.Errorf("parallel execution failed: %d sub dag(s) failed", failedCount)
 	}
 
@@ -340,6 +379,9 @@ func (e *parallelExecutor) GetOutputsValue() any {
 func (e *parallelExecutor) GetStatusDetails() []ir.NodeStatusDetail {
 	e.lock.Lock()
 	defer e.lock.Unlock()
+	if e.nodes != nil {
+		return e.nodeStatusDetails()
+	}
 
 	nameCounts := make(map[string]int, len(e.runParamsList))
 	for _, params := range e.runParamsList {
@@ -584,6 +626,9 @@ func nextPendingDelay(
 
 // outputResults aggregates and outputs all sub DAG results
 func (e *parallelExecutor) outputResults() error {
+	if e.nodes != nil {
+		return e.outputNodeResults()
+	}
 	e.lock.Lock()
 	defer e.lock.Unlock()
 
@@ -689,7 +734,13 @@ func (e *parallelExecutor) newChildExecutor(
 		target = e.step.SubDAG.Name
 	}
 
-	child, err := executor.NewSubDAGExecutor(ctx, target)
+	var child *executor.SubDAGExecutor
+	var err error
+	if e.nodes != nil {
+		child, err = e.newNodeChildExecutor(ctx)
+	} else {
+		child, err = executor.NewSubDAGExecutor(ctx, target)
+	}
 	if err != nil {
 		return nil, runParams, err
 	}

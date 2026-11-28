@@ -25,6 +25,9 @@ import (
 
 type SecretReferenceClient interface {
 	ResolveSecretReference(ctx context.Context, owner serviceregistry.HostInfo, ref secretref.Ref, workspace string, checkOnly bool, run SecretReferenceRun) (string, error)
+	// ResolveNodeSecretReference resolves ref for the connection to node, its
+	// bastion's included.
+	ResolveNodeSecretReference(ctx context.Context, owner serviceregistry.HostInfo, node string, ref secretref.Ref, workspace string, run SecretReferenceRun) (string, error)
 }
 
 type SecretReferenceRun struct {
@@ -68,12 +71,27 @@ func (r *secretReferenceResolver) resolve(ctx context.Context, ref secretref.Ref
 	return r.client.ResolveSecretReference(ctx, r.owner, ref, r.workspace, checkOnly, r.run)
 }
 
+// ResolveNodeReference resolves the credential ref of the connection to an
+// inventory node, its bastion's included.
+func (r *secretReferenceResolver) ResolveNodeReference(ctx context.Context, node string, ref secretref.Ref) (string, error) {
+	return r.client.ResolveNodeSecretReference(ctx, r.owner, node, ref, r.workspace, r.run)
+}
+
 func (cli *clientImpl) ResolveSecretReference(ctx context.Context, owner serviceregistry.HostInfo, ref secretref.Ref, workspace string, checkOnly bool, run SecretReferenceRun) (string, error) {
+	return cli.sendSecretReference(ctx, owner, secretReferenceRequest(ref, workspace, checkOnly, run))
+}
+
+func (cli *clientImpl) ResolveNodeSecretReference(ctx context.Context, owner serviceregistry.HostInfo, node string, ref secretref.Ref, workspace string, run SecretReferenceRun) (string, error) {
+	req := secretReferenceRequest(ref, workspace, false, run)
+	req.Name, req.Node = "", node
+	return cli.sendSecretReference(ctx, owner, req)
+}
+
+func (cli *clientImpl) sendSecretReference(ctx context.Context, owner serviceregistry.HostInfo, req *coordinatorv1.ResolveSecretReferenceRequest) (string, error) {
 	if !emptyCoordinatorOwner(owner) && !completeCoordinatorOwner(owner) {
 		return "", fmt.Errorf("secret reference owner coordinator endpoint is incomplete")
 	}
 
-	req := secretReferenceRequest(ref, workspace, checkOnly, run)
 	if completeCoordinatorOwner(owner) {
 		return cli.resolveSecretReferenceTo(ctx, owner, req)
 	}
@@ -154,7 +172,10 @@ func (h *Handler) ResolveSecretReference(ctx context.Context, req *coordinatorv1
 		Name: req.GetName(),
 		Ref:  req.GetRef(),
 	}
-	if ref.Name == "" {
+	switch {
+	case ref.Name != "" && req.GetNode() != "":
+		return nil, status.Error(codes.InvalidArgument, "secret name and node cannot both be set")
+	case ref.Name == "" && req.GetNode() == "":
 		return nil, status.Error(codes.InvalidArgument, "secret name is required")
 	}
 	if ref.Ref == "" {
@@ -167,7 +188,7 @@ func (h *Handler) ResolveSecretReference(ctx context.Context, req *coordinatorv1
 		return nil, err
 	}
 
-	resolver := secretpkg.NewReferenceResolver(h.secretStore, req.GetWorkspace())
+	resolver := h.secretReferenceResolver(req.GetWorkspace())
 	if req.GetCheckOnly() {
 		if err := resolver.CheckReferenceAccessibility(ctx, ref); err != nil {
 			return nil, secretReferenceRPCError(err)
@@ -182,52 +203,72 @@ func (h *Handler) ResolveSecretReference(ctx context.Context, req *coordinatorv1
 	return &coordinatorv1.ResolveSecretReferenceResponse{Value: value}, nil
 }
 
+// secretReferenceResolver returns the resolver for a request that names
+// workspace. While projects are on, the workspace adds no layer.
+func (h *Handler) secretReferenceResolver(workspace string) *secretpkg.ReferenceResolver {
+	if h.projectsEnabled {
+		return secretpkg.NewProjectReferenceResolver(h.secretStore)
+	}
+	return secretpkg.NewReferenceResolver(h.secretStore, workspace)
+}
+
 func (h *Handler) authorizeSecretReference(ctx context.Context, req *coordinatorv1.ResolveSecretReferenceRequest, ref secretref.Ref) error {
-	if req.GetWorkerId() == "" {
-		return status.Error(codes.InvalidArgument, "worker_id is required")
-	}
-	if req.GetAttemptKey() == "" {
-		return status.Error(codes.InvalidArgument, "attempt_key is required")
-	}
-	if req.GetAttemptId() == "" {
-		return status.Error(codes.InvalidArgument, "attempt_id is required")
-	}
-	if h.dagRunLeaseStore == nil {
-		return status.Error(codes.FailedPrecondition, "dag-run lease store is not configured")
-	}
-	if h.dagRunRepository == nil {
-		return status.Error(codes.FailedPrecondition, "DAG-run repository is not configured")
-	}
-
-	lease, err := h.dagRunLeaseStore.Get(ctx, req.GetAttemptKey())
-	if err != nil {
-		if errors.Is(err, dispatch.ErrDAGRunLeaseNotFound) {
-			return status.Error(codes.PermissionDenied, secretReferenceAccessDenied)
-		}
-		return status.Error(codes.Internal, err.Error())
-	}
-	if lease.WorkerID != req.GetWorkerId() || lease.AttemptID != req.GetAttemptId() {
-		return status.Error(codes.PermissionDenied, secretReferenceAccessDenied)
-	}
-	if !lease.IsFresh(time.Now().UTC(), h.staleLeaseThreshold) {
-		return status.Error(codes.PermissionDenied, secretReferenceAccessDenied)
-	}
-
-	attempt, err := h.authorizedAttempt(ctx, lease, secretReferenceAccessDenied)
-	if err != nil {
-		return err
-	}
-	dag, err := h.authorizedDAG(ctx, attempt, req.GetDagName(), secretReferenceAccessDenied)
+	dag, err := h.leaseDAG(ctx, req.GetWorkerId(), req.GetAttemptKey(), req.GetAttemptId(), req.GetDagName(), secretReferenceAccessDenied)
 	if err != nil {
 		return err
 	}
 	if secretpkg.NormalizeWorkspace(req.GetWorkspace()) != dagWorkspace(dag) {
 		return status.Error(codes.PermissionDenied, secretReferenceAccessDenied)
 	}
+	if node := req.GetNode(); node != "" {
+		return h.authorizeNodeSecret(ctx, dag, node, ref.Ref)
+	}
 	if !secretReferenceDeclared(dag, ref) {
 		return status.Error(codes.PermissionDenied, secretReferenceAccessDenied)
 	}
 	return nil
+}
+
+// leaseDAG returns the DAG a worker's request acts for: the DAG of the
+// attempt whose lease the worker holds, or dagName when a declared edge
+// reaches it. The lease must be the worker's and fresh. Each refusal of
+// access carries deniedMessage.
+func (h *Handler) leaseDAG(ctx context.Context, workerID, attemptKey, attemptID, dagName, deniedMessage string) (*ir.DAG, error) {
+	if workerID == "" {
+		return nil, status.Error(codes.InvalidArgument, "worker_id is required")
+	}
+	if attemptKey == "" {
+		return nil, status.Error(codes.InvalidArgument, "attempt_key is required")
+	}
+	if attemptID == "" {
+		return nil, status.Error(codes.InvalidArgument, "attempt_id is required")
+	}
+	if h.dagRunLeaseStore == nil {
+		return nil, status.Error(codes.FailedPrecondition, "dag-run lease store is not configured")
+	}
+	if h.dagRunRepository == nil {
+		return nil, status.Error(codes.FailedPrecondition, "DAG-run repository is not configured")
+	}
+
+	lease, err := h.dagRunLeaseStore.Get(ctx, attemptKey)
+	if err != nil {
+		if errors.Is(err, dispatch.ErrDAGRunLeaseNotFound) {
+			return nil, status.Error(codes.PermissionDenied, deniedMessage)
+		}
+		return nil, status.Error(codes.Internal, err.Error())
+	}
+	if lease.WorkerID != workerID || lease.AttemptID != attemptID {
+		return nil, status.Error(codes.PermissionDenied, deniedMessage)
+	}
+	if !lease.IsFresh(time.Now().UTC(), h.staleLeaseThreshold) {
+		return nil, status.Error(codes.PermissionDenied, deniedMessage)
+	}
+
+	attempt, err := h.authorizedAttempt(ctx, lease, deniedMessage)
+	if err != nil {
+		return nil, err
+	}
+	return h.authorizedDAG(ctx, attempt, dagName, deniedMessage)
 }
 
 func (h *Handler) authorizedAttempt(ctx context.Context, lease *dispatch.DAGRunLease, deniedMessage string) (dagrun.Attempt, error) {
@@ -321,24 +362,54 @@ func (h *Handler) reachableDAG(ctx context.Context, dag *ir.DAG, name string, vi
 	return nil
 }
 
+// externalSubDAGNames returns the child DAGs that steps of dag and of its
+// local DAGs run by name, foreach bodies and handlers included, except local
+// DAGs.
 func externalSubDAGNames(dag *ir.DAG) []string {
 	var names []string
-	var collect func(*ir.DAG)
-	collect = func(current *ir.DAG) {
-		if current == nil {
-			return
-		}
-		for _, step := range current.Steps {
-			if step.SubDAG != nil && localDAGByName(dag, step.SubDAG.Name) == nil {
-				names = append(names, step.SubDAG.Name)
+	eachLocalDAG(dag, func(current *ir.DAG) {
+		eachOwnSubDAG(current, func(child *ir.SubDAG) {
+			if localDAGByName(dag, child.Name) == nil {
+				names = append(names, child.Name)
+			}
+		})
+	})
+	return names
+}
+
+// eachLocalDAG calls fn with dag and each of its local DAGs, nested ones
+// included.
+func eachLocalDAG(dag *ir.DAG, fn func(*ir.DAG)) {
+	if dag == nil {
+		return
+	}
+	fn(dag)
+	for _, child := range dag.LocalDAGs {
+		eachLocalDAG(child, fn)
+	}
+}
+
+// eachOwnSubDAG calls fn with the child DAG of each step of dag that runs
+// one, foreach bodies and handlers included, but not with those of its local
+// DAGs.
+func eachOwnSubDAG(dag *ir.DAG, fn func(*ir.SubDAG)) {
+	var visit func(steps []ir.Step)
+	visit = func(steps []ir.Step) {
+		for _, step := range steps {
+			if step.SubDAG != nil {
+				fn(step.SubDAG)
+			}
+			if step.Foreach != nil {
+				visit(step.Foreach.Steps)
 			}
 		}
-		for _, child := range current.LocalDAGs {
-			collect(child)
+	}
+	visit(dag.Steps)
+	for _, handler := range []*ir.Step{dag.HandlerOn.Init, dag.HandlerOn.Failure, dag.HandlerOn.Success, dag.HandlerOn.Abort, dag.HandlerOn.Exit, dag.HandlerOn.Wait} {
+		if handler != nil {
+			visit([]ir.Step{*handler})
 		}
 	}
-	collect(dag)
-	return names
 }
 
 func dagWorkspace(dag *ir.DAG) string {
@@ -357,6 +428,13 @@ func secretReferenceDeclared(dag *ir.DAG, ref secretref.Ref) bool {
 	}
 	for _, declared := range dag.Secrets {
 		if declared.Name == ref.Name && declared.Ref == ref.Ref && declared.Provider == "" && declared.Key == "" && len(declared.Options) == 0 {
+			return true
+		}
+	}
+	// SSH credential refs are matched by ref alone; their names only label
+	// the field that uses them.
+	for _, declared := range dag.CredentialRefs {
+		if declared.Ref == ref.Ref {
 			return true
 		}
 	}

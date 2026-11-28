@@ -8,9 +8,13 @@ import (
 	"errors"
 	"fmt"
 	"os/exec"
+	"strconv"
 	"strings"
 
 	"github.com/dagucloud/dagu/v2/internal/cmn/cmdutil"
+	"github.com/dagucloud/dagu/v2/internal/cmn/logger"
+	"github.com/dagucloud/dagu/v2/internal/cmn/logger/tag"
+	"github.com/dagucloud/dagu/v2/internal/cmn/masking"
 	"github.com/dagucloud/dagu/v2/internal/cmn/stringutil"
 	cmnvalue "github.com/dagucloud/dagu/v2/internal/cmn/value"
 	"github.com/dagucloud/dagu/v2/internal/ir"
@@ -34,18 +38,52 @@ const (
 	ErrMsgOtherConditionFailed = "other condition failed to evaluate"
 )
 
+// errScriptedNotMet is the outcome of a condition that a ConditionOverride
+// scripts as not met.
+var errScriptedNotMet = fmt.Errorf("%w: scripted as not met", ErrConditionNotMet)
+
+// ConditionOverride scripts, for a workflow test, the conditions that would
+// run a command (see ir.Condition.RunsCommand), and bounds the steps that
+// repeat without a limit. Each scripted outcome holds after negate applies.
+// Every other condition evaluates as written.
+type ConditionOverride interface {
+	// DAGPrecondition returns whether the DAG-level preconditions that run a
+	// command are met, or nil when they run as written.
+	DAGPrecondition() *bool
+	// Precondition returns whether the step's preconditions that run a
+	// command are met, or nil when they run as written. LifecycleHandler
+	// reports from ctx whether the step is a lifecycle handler.
+	Precondition(ctx context.Context, step ir.Step) *bool
+	// RepeatCondition returns whether the step's repeat condition, when it
+	// runs a command, is met after the step's latest execution, or nil when
+	// it runs as written.
+	RepeatCondition(step ir.Step) *bool
+	// ContinuousLimit returns how many executions a step that repeats
+	// without a limit runs before it stops, or false when it repeats as
+	// written. A limit of 0 stops the run with an UnboundedRepeatError
+	// before the step starts.
+	ContinuousLimit(step ir.Step) (limit int, ok bool)
+}
+
 // EvaluateConditions evaluates conditions and returns their runtime results.
 func EvaluateConditions(ctx context.Context, shell []string, conditions []*ir.Condition) ([]ir.ConditionResult, error) {
+	return evaluateConditions(ctx, shell, conditions, nil)
+}
+
+// evaluateConditions is EvaluateConditions with every condition that runs a
+// command taking the outcome scripted holds, when it is not nil.
+func evaluateConditions(ctx context.Context, shell []string, conditions []*ir.Condition, scripted *bool) ([]ir.ConditionResult, error) {
 	results := conditionResults(conditions)
 	var lastErr, evalErr error
 
 	for i := range conditions {
-		if err := EvalCondition(ctx, shell, conditions[i]); err != nil {
+		if err := evalScriptedCondition(ctx, shell, conditions[i], scripted); err != nil {
 			results[i].Error = err.Error()
 			lastErr = err
 			if evalErr == nil && !errors.Is(err, ErrConditionNotMet) {
 				evalErr = err
 			}
+			logConditionFailure(ctx, conditions[i], err)
 		}
 	}
 
@@ -79,6 +117,24 @@ func EvaluateConditions(ctx context.Context, shell []string, conditions []*ir.Co
 	return results, err
 }
 
+// logConditionFailure logs a failed condition under the field it was authored
+// in, so the run log names each failing condition. Checks cut short by abort or
+// timeout are not logged, as the interruption decides the outcome.
+func logConditionFailure(ctx context.Context, c *ir.Condition, err error) {
+	if ctx.Err() != nil {
+		return
+	}
+	field := tag.String("condition", c.Condition)
+	if c.Eval != "" {
+		field = tag.String("eval", c.Eval)
+	}
+	msg := "Condition failed to evaluate"
+	if errors.Is(err, ErrConditionNotMet) {
+		msg = "Condition was not met"
+	}
+	logger.Info(ctx, msg, field, tag.Error(err))
+}
+
 func conditionResults(conditions []*ir.Condition) []ir.ConditionResult {
 	if len(conditions) == 0 {
 		return nil
@@ -95,8 +151,26 @@ func conditionResults(conditions []*ir.Condition) []ir.ConditionResult {
 // EvalCondition evaluates the condition and returns the actual value.
 // It returns an error if the evaluation failed or the condition is invalid.
 // If c.Negate is true, the result is inverted: the condition passes when it
-// would normally fail, and vice versa.
+// would normally fail, and vice versa. The run's secrets are masked in the
+// returned error.
 func EvalCondition(ctx context.Context, shell []string, c *ir.Condition) error {
+	return maskConditionError(ctx, evalCondition(ctx, shell, c))
+}
+
+// evalScriptedCondition returns the outcome scripted holds for a condition
+// that runs a command, without running it, and evaluates any other
+// condition.
+func evalScriptedCondition(ctx context.Context, shell []string, c *ir.Condition, scripted *bool) error {
+	if scripted == nil || !c.RunsCommand() {
+		return EvalCondition(ctx, shell, c)
+	}
+	if *scripted {
+		return nil
+	}
+	return errScriptedNotMet
+}
+
+func evalCondition(ctx context.Context, shell []string, c *ir.Condition) error {
 	var err error
 	switch {
 	case len(c.ExpectedPatterns()) > 0 && (c.Condition != "" || c.Eval != ""):
@@ -124,6 +198,42 @@ func EvalCondition(ctx context.Context, shell []string, c *ir.Condition) error {
 	return err
 }
 
+// maskedConditionError is a condition error whose message has the run's
+// secrets masked. The original error stays reachable for errors.Is.
+type maskedConditionError struct {
+	msg string
+	err error
+}
+
+func (e *maskedConditionError) Error() string { return e.msg }
+
+func (e *maskedConditionError) Unwrap() error { return e.err }
+
+// maskConditionError masks the run's secrets in err, as condition errors quote
+// resolved values and are logged and persisted with the run. Values are quoted
+// with %q, so the escaped form of each secret is masked too.
+func maskConditionError(ctx context.Context, err error) error {
+	if err == nil {
+		return nil
+	}
+	rCtx, ok := LookupDAGContext(ctx)
+	if !ok {
+		return err
+	}
+	var secrets []string
+	for name, value := range rCtx.EnvScope.AllSecrets() {
+		secrets = append(secrets, name+"="+value)
+		if quoted := strconv.Quote(value); quoted[1:len(quoted)-1] != value {
+			secrets = append(secrets, name+"="+quoted[1:len(quoted)-1])
+		}
+	}
+	msg := masking.NewMasker(masking.SourcedEnvVars{Secrets: secrets}).MaskString(err.Error())
+	if msg == err.Error() {
+		return err
+	}
+	return &maskedConditionError{msg: msg, err: err}
+}
+
 // matchCondition evaluates the condition and checks if it matches any of the
 // expected patterns. It returns an error if the condition was not met.
 func matchCondition(ctx context.Context, shell []string, c *ir.Condition) error {
@@ -137,7 +247,7 @@ func matchCondition(ctx context.Context, shell []string, c *ir.Condition) error 
 
 	evaluatedVal, err := resolveRuntimeString(ctx, raw, field)
 	if err != nil {
-		return fmt.Errorf("failed to evaluate the value: Error=%v", err)
+		return fmt.Errorf("failed to evaluate the value: Error=%w", err)
 	}
 
 	patterns := c.ExpectedPatterns()

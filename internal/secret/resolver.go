@@ -23,6 +23,13 @@ func NewReferenceResolver(store Store, workspace string) *ReferenceResolver {
 	}
 }
 
+// NewProjectReferenceResolver returns a resolver of refs among the secrets
+// of the project whose store it is given. It never reads a workspace's
+// secrets.
+func NewProjectReferenceResolver(store Store) *ReferenceResolver {
+	return NewReferenceResolver(store, GlobalWorkspace)
+}
+
 func (r *ReferenceResolver) ResolveReference(ctx context.Context, ref secretref.Ref) (string, error) {
 	sec, err := r.lookup(ctx, ref)
 	if err != nil {
@@ -58,6 +65,11 @@ func (r *ReferenceResolver) CheckReferenceAccessibility(ctx context.Context, ref
 func (r *ReferenceResolver) lookup(ctx context.Context, ref secretref.Ref) (*Secret, error) {
 	if r == nil || r.store == nil {
 		return nil, fmt.Errorf("secret store is not configured")
+	}
+	// Every read of a registry secret by ref ends here, so this one check
+	// covers DAG secrets, SSH credentials, node connections and the CLI.
+	if secretref.IsReserved(ref.Ref) {
+		return nil, fmt.Errorf("%w: %q starts with %q and the resolver never returns it", ErrReservedRef, ref.Ref, secretref.ReservedPrefix)
 	}
 	sec, err := r.getByRef(ctx, ref.Ref)
 	if err != nil {

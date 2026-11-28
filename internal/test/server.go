@@ -4,17 +4,23 @@
 package test
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"net"
 	"net/http"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/dagucloud/dagu/v2/internal/cmn/config"
+	"github.com/dagucloud/dagu/v2/internal/launcher"
 	"github.com/dagucloud/dagu/v2/internal/persis"
+	"github.com/dagucloud/dagu/v2/internal/persis/file"
+	filebackfill "github.com/dagucloud/dagu/v2/internal/persis/file/backfill"
 	"github.com/dagucloud/dagu/v2/internal/persis/store"
+	"github.com/dagucloud/dagu/v2/internal/project"
 	"github.com/dagucloud/dagu/v2/internal/service/coordinator"
 	"github.com/dagucloud/dagu/v2/internal/service/frontend"
 	"github.com/dagucloud/dagu/v2/internal/service/frontend/api/pathutil"
@@ -27,6 +33,19 @@ import (
 // Server represents a test HTTP server instance
 type Server struct {
 	Helper
+}
+
+// runStopTimeout bounds how long a test's cleanup waits for its runs to stop.
+const runStopTimeout = 30 * time.Second
+
+// stopRuns stops the run processes a test started and waits for them to exit.
+func stopRuns(t *testing.T, ctx context.Context, runs *launcher.ProcessRegistry) {
+	t.Helper()
+	select {
+	case <-runs.Propagate(ctx, syscall.SIGTERM):
+	case <-time.After(runStopTimeout):
+		t.Logf("run processes still running %v after SIGTERM", runStopTimeout)
+	}
 }
 
 // ReserveServerListener binds a loopback listener and closes it during test cleanup.
@@ -74,6 +93,12 @@ func SetupServer(t *testing.T, opts ...HelperOption) Server {
 
 	helper := Setup(t, opts...)
 
+	// Run processes outlive the server that starts them. A test's runs end
+	// before its home is removed, so none of them runs on into a later test.
+	runs := launcher.NewProcessRegistry()
+	helper.Context = launcher.ContextWithProcessRegistry(helper.Context, runs)
+	t.Cleanup(func() { stopRuns(t, helper.Context, runs) })
+
 	srv := Server{Helper: helper}
 
 	server, err := srv.newFrontendServer(listener)
@@ -102,10 +127,21 @@ func (srv *Server) newFrontendServer(listener net.Listener) (*frontend.Server, e
 		frontend.WithAPIOption(apiv1.WithDAGRunLeaseStore(srv.DAGRunLeaseStore)),
 		frontend.WithAPIOption(apiv1.WithWorkerHeartbeatStore(srv.WorkerHeartbeatStore)),
 	}, srv.ServerOptions...)
-	stores, err := frontendfile.NewStores(srv.Context, srv.Config, srv.Backend)
+	serverStores := file.NewServerStores(srv.Config)
+	settings, err := file.NewProjectSettings(srv.Config, serverStores, project.DefaultName)
+	if err != nil {
+		return nil, fmt.Errorf("failed to open the default project's settings: %w", err)
+	}
+	stores, err := frontendfile.NewStores(srv.Context, srv.Config, serverStores, settings)
 	if err != nil {
 		return nil, fmt.Errorf("failed to initialize server stores: %w", err)
 	}
+	pauses := store.NewSchedulerPauseStore(srv.Backend.Collection(persis.CollectionSchedulerProcess))
+	periods := store.NewPeriodStore(
+		srv.Backend.Collection(persis.CollectionSchedulerState),
+		srv.Backend.Collection(persis.CollectionSchedulerProcess),
+		pauses,
+	)
 	server, err := frontend.NewServer(frontend.ServerConfig{
 		Context:              srv.Context,
 		Config:               srv.Config,
@@ -119,10 +155,10 @@ func (srv *Server) newFrontendServer(listener net.Listener) (*frontend.Server, e
 		ServiceRegistry:      srv.ServiceRegistry,
 		DAGRunLeaseStore:     srv.DAGRunLeaseStore,
 		WorkerHeartbeatStore: srv.WorkerHeartbeatStore,
-		SchedulerPauseStore: store.NewSchedulerPauseStore(
-			srv.Backend.Collection(persis.CollectionSchedulerState),
-		),
-		Stores: stores,
+		SchedulerPauseStore:  pauses,
+		BackfillStore:        filebackfill.New(filebackfill.Dir(srv.Config.Paths.DataDir)),
+		PeriodStore:          periods,
+		Stores:               stores,
 	}, serverOpts...)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create server: %w", err)
@@ -283,6 +319,14 @@ func (r *Request) Send(t *testing.T) *Response {
 			SetHeader("Content-Type", "application/json").
 			Patch(url)
 	case http.MethodPut:
+		if raw, ok := r.body.([]byte); ok {
+			// A byte slice is sent as it is, for the routes that take a file.
+			res, err = req.
+				SetBody(raw).
+				SetHeader("Content-Type", "application/octet-stream").
+				Put(url)
+			break
+		}
 		jsonBody, jsonErr := json.Marshal(r.body)
 		require.NoError(t, jsonErr, "failed to marshal request body")
 

@@ -155,6 +155,14 @@ func TestXlsxMultiRowHeaderAndTableDetection(t *testing.T) {
 	require.Equal(t, float64(100), multi.Rows[0]["Amount Net"])
 	require.Equal(t, float64(3), multi.Rows[0]["_row"])
 
+	merged := harness.NewRunner(t)
+	merged.Run("start", "multirow_header_merged.yaml").ExpectExitCode(0)
+	readJSON(t, merged, "out.json", &multi)
+	require.Equal(t, []string{"invoice", "net", "Note"}, multi.Headers, "a cell merged over both header rows is named once")
+	require.Len(t, multi.Rows, 1)
+	require.Equal(t, "INV-1", multi.Rows[0]["invoice"])
+	require.Equal(t, "x", multi.Rows[0]["Note"])
+
 	offset := harness.NewRunner(t)
 	offset.Run("start", "table_detection.yaml").ExpectExitCode(0)
 	var detected struct {
@@ -357,5 +365,22 @@ func TestXlsxValidation(t *testing.T) {
 			result.ExpectNonZeroExitCode()
 			result.ExpectStderrContains(tc.message)
 		})
+	}
+}
+
+func TestXlsxUpdateRowsKeyAliasForeach(t *testing.T) {
+	t.Parallel()
+	dagu := harness.NewRunner(t)
+	dagu.Run("start", "update_rows_key_alias_foreach.yaml").ExpectExitCode(0)
+	var out struct {
+		Rows []map[string]any `json:"rows"`
+	}
+	readJSON(t, dagu, "out.json", &out)
+	require.Len(t, out.Rows, 2)
+	require.Equal(t, "INV-1", out.Rows[0]["注文番号"])
+	require.Equal(t, "INV-2", out.Rows[1]["注文番号"])
+	for _, row := range out.Rows {
+		require.Equal(t, "処理済み", row["状態"])
+		require.NotContains(t, row, "order_id")
 	}
 }

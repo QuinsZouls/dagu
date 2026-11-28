@@ -28,6 +28,7 @@ func TestResolver(t *testing.T) {
 		assert.Equal(t, config.Paths{
 			ConfigDir:             filepath.Join(tmpDir, config.AppSlug),
 			DAGsDir:               filepath.Join(tmpDir, config.AppSlug, "dags"),
+			ProjectsDir:           filepath.Join(tmpDir, config.AppSlug, "projects"),
 			SuspendFlagsDir:       filepath.Join(tmpDir, config.AppSlug, "data", "suspend"),
 			LegacySuspendFlagsDir: filepath.Join(tmpDir, config.AppSlug, "suspend"),
 			DataDir:               filepath.Join(tmpDir, config.AppSlug, "data"),
@@ -37,6 +38,7 @@ func TestResolver(t *testing.T) {
 			AdminLogsDir:          filepath.Join(tmpDir, config.AppSlug, "logs/admin"),
 			EventStoreDir:         filepath.Join(tmpDir, config.AppSlug, "logs/admin/events"),
 			BaseConfigFile:        filepath.Join(tmpDir, config.AppSlug, "base.yaml"),
+			CalendarsDir:          filepath.Join(tmpDir, config.AppSlug, "calendars"),
 		}, paths)
 	})
 	t.Run("AppHomeDirectoryRelativePath", func(t *testing.T) {
@@ -70,6 +72,7 @@ func TestResolver(t *testing.T) {
 		assert.Equal(t, config.Paths{
 			ConfigDir:             legacyPath,
 			DAGsDir:               filepath.Join(legacyPath, "dags"),
+			ProjectsDir:           filepath.Join(legacyPath, "projects"),
 			SuspendFlagsDir:       filepath.Join(legacyPath, "data", "suspend"),
 			LegacySuspendFlagsDir: filepath.Join(legacyPath, "suspend"),
 			DataDir:               filepath.Join(legacyPath, "data"),
@@ -79,6 +82,7 @@ func TestResolver(t *testing.T) {
 			AdminLogsDir:          filepath.Join(legacyPath, "logs", "admin"),
 			EventStoreDir:         filepath.Join(legacyPath, "logs", "admin", "events"),
 			BaseConfigFile:        filepath.Join(legacyPath, "base.yaml"),
+			CalendarsDir:          filepath.Join(legacyPath, "calendars"),
 			Notices:               []string{config.ExistingHomeDirNoticePrefix + legacyPath + "."},
 		}, paths)
 	})
@@ -99,6 +103,7 @@ func TestResolver(t *testing.T) {
 		assert.Equal(t, config.Paths{
 			ConfigDir:             filepath.Join(configHome, config.AppSlug),
 			DAGsDir:               filepath.Join(configHome, config.AppSlug, "dags"),
+			ProjectsDir:           filepath.Join(configHome, config.AppSlug, "projects"),
 			SuspendFlagsDir:       filepath.Join(dataHome, config.AppSlug, "data", "suspend"),
 			LegacySuspendFlagsDir: filepath.Join(dataHome, config.AppSlug, "suspend"),
 			DataDir:               filepath.Join(dataHome, config.AppSlug, "data"),
@@ -108,6 +113,7 @@ func TestResolver(t *testing.T) {
 			AdminLogsDir:          filepath.Join(dataHome, config.AppSlug, "logs", "admin"),
 			EventStoreDir:         filepath.Join(dataHome, config.AppSlug, "logs", "admin", "events"),
 			BaseConfigFile:        filepath.Join(configHome, config.AppSlug, "base.yaml"),
+			CalendarsDir:          filepath.Join(configHome, config.AppSlug, "calendars"),
 		}, paths)
 	})
 }

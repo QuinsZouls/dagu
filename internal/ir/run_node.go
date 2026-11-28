@@ -103,7 +103,8 @@ type Node struct {
 	RetriedAt           string               `json:"retriedAt,omitempty"`
 	RetryCount          int                  `json:"retryCount,omitempty"`
 	DoneCount           int                  `json:"doneCount,omitempty"`
-	Repeated            bool                 `json:"repeated,omitempty"` // indicates if the node has been repeated
+	Repeated            bool                 `json:"repeated,omitempty"`   // indicates if the node has been repeated
+	Continuous          bool                 `json:"continuous,omitempty"` // the step repeats without a limit (spec 083)
 	SkippedByRetry      bool                 `json:"skippedByRetry,omitempty"`
 	Error               string               `json:"error,omitempty"`
 	StatusDetails       []NodeStatusDetail   `json:"statusDetails,omitempty"`
@@ -114,10 +115,20 @@ type Node struct {
 	OutputValue         *string              `json:"outputValue,omitempty"`
 	OutputsValue        *string              `json:"outputsValue,omitempty"`
 	StepOutputsValue    *string              `json:"stepOutputsValue,omitempty"`
-	HumanTaskInput      json.RawMessage      `json:"humanTaskInput,omitempty"`
+	// MaskedOutputs records which of the outputs above secret masking changed,
+	// so a retry does not feed the masked text to a step as if it were the value.
+	MaskedOutputs  *MaskedOutputs  `json:"maskedOutputs,omitempty"`
+	HumanTaskInput json.RawMessage `json:"humanTaskInput,omitempty"`
 	// AgentState stores the goal progress of an agent DAG's agent
 	// step, so a suspended run resumes with its task list intact.
 	AgentState json.RawMessage `json:"agentState,omitempty"`
+	// SkippedByNodeList marks a step with nodes that the run's node list left
+	// with no node. Like SkippedByRetry, it does not block later steps.
+	SkippedByNodeList bool `json:"skippedByNodeList,omitempty"`
+	// RetryNodeRunsDir is the directory of the node run records whose nodes
+	// a retry of this step with nodes keeps: those of the step's latest
+	// attempt that recorded its nodes (RFC 013 §Retry).
+	RetryNodeRunsDir string `json:"retryNodeRunsDir,omitempty"`
 	// HumanTaskCompletedBy records who completed this human task.
 	HumanTaskCompletedBy string `json:"humanTaskCompletedBy,omitempty"`
 	// HumanTaskCompletedByID records the subject ID that completed this human task.
@@ -157,12 +168,58 @@ type Node struct {
 	ToolDefinitions []ToolDefinition `json:"toolDefinitions,omitempty"`
 	// AgentSession stores managed coding-agent state for display and durable resume.
 	AgentSession *AgentSession `json:"agentSession,omitempty"`
+	// ModelUsage is what the step's calls to models used, over every attempt
+	// of the step in this run.
+	ModelUsage *StepModelUsage `json:"modelUsage,omitempty"`
+	// StdoutStart and StderrStart are the sizes of Stdout and Stderr when the
+	// latest execution started, in the status of the process that ran it. A
+	// stored status does not hold them.
+	StdoutStart int64 `json:"-"`
+	StderrStart int64 `json:"-"`
 
 	// outputsValueFrom and stepOutputsValueFrom name the output field whose
 	// value a stored node repeats, so a status file holds that value once.
 	// Only StoredStatus sets them; reading a node restores the value.
 	outputsValueFrom     string
 	stepOutputsValueFrom string
+}
+
+// MaskedOutputs names the outputs of a node whose stored text secret masking
+// changed, by how a step reads them. The original text is not stored, so a run
+// that restores the node cannot use these outputs.
+type MaskedOutputs struct {
+	// Variables are the output variables changed, read as ${NAME}.
+	Variables []string `json:"variables,omitempty"`
+	// Published are the published outputs changed, read as
+	// ${steps.<id>.outputs.<name>}.
+	Published []string `json:"published,omitempty"`
+	// AllPublished is set when the published names cannot be trusted, because
+	// masking changed an output name or masked the outputs as text.
+	AllPublished bool `json:"allPublished,omitempty"`
+	// Captured is set when the captured output changed, read as ${<id>.output}
+	// or ${<id>.outputs...}.
+	Captured bool `json:"captured,omitempty"`
+}
+
+// HasVariable reports whether the output variable is masked.
+func (m *MaskedOutputs) HasVariable(name string) bool {
+	return m != nil && slices.Contains(m.Variables, name)
+}
+
+// HasCaptured reports whether the captured output is masked.
+func (m *MaskedOutputs) HasCaptured() bool {
+	return m != nil && m.Captured
+}
+
+// Clone returns a copy of m.
+func (m *MaskedOutputs) Clone() *MaskedOutputs {
+	if m == nil {
+		return nil
+	}
+	clone := *m
+	clone.Variables = slices.Clone(m.Variables)
+	clone.Published = slices.Clone(m.Published)
+	return &clone
 }
 
 // The output fields a stored node's other output fields may repeat.
@@ -285,6 +342,8 @@ type SubDAGRun struct {
 	DAGRunID     string `json:"dagRunId,omitempty"`
 	Params       string `json:"params,omitempty"`
 	ParallelItem string `json:"parallelItem,omitempty"`
+	// Node names the inventory node the child run is bound to (RFC 013).
+	Node string `json:"node,omitempty"`
 	// DAGName is the name of the executed sub-DAG.
 	// For chat tool calls, this is the tool DAG name.
 	// This field enables UI drill-down when step.call is not set.

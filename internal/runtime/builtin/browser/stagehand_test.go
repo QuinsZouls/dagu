@@ -14,6 +14,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httputil"
 	"net/url"
 	"os"
 	"os/exec"
@@ -24,11 +25,14 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
 	stagehand "github.com/browserbase/stagehand/packages/sdk-go/v4"
 	"github.com/dagucloud/dagu/v2/internal/browserhost"
+	"github.com/dagucloud/dagu/v2/internal/browserhost/writegate"
+	"github.com/dagucloud/dagu/v2/internal/cmn/procutil"
 	"github.com/dagucloud/dagu/v2/internal/test/chrometest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -51,19 +55,30 @@ const shopPage = `<!doctype html><html><head><title>Shop</title></head><body>
 <button onclick="document.getElementById('status').textContent='clicked'">Submit</button>
 </body></html>`
 
-// testBrowserDir keeps what test browsers learn about the executable, so
-// only the first headless launch of a test process learns its user agent.
-var testBrowserDir string
+var (
+	browserDirOnce sync.Once
+	browserDir     string
+	browserDirErr  error
+)
+
+// testBrowserDir returns where test browsers keep what they learn about the
+// executable, so only the first headless launch of a test process learns its
+// user agent. It is made on first use, so a helper process that launches no
+// browser leaves none behind when a test kills it.
+func testBrowserDir(t *testing.T) string {
+	t.Helper()
+	browserDirOnce.Do(func() {
+		browserDir, browserDirErr = os.MkdirTemp("", "dagu-browser-state-")
+	})
+	require.NoError(t, browserDirErr)
+	return browserDir
+}
 
 func TestMain(m *testing.M) {
-	dir, err := os.MkdirTemp("", "dagu-browser-state-")
-	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		os.Exit(1)
-	}
-	testBrowserDir = dir
 	code := m.Run()
-	_ = os.RemoveAll(dir)
+	if browserDir != "" {
+		_ = os.RemoveAll(browserDir)
+	}
 	os.Exit(code)
 }
 
@@ -135,9 +150,11 @@ func launchBrowser(t *testing.T, opts launchOptions) engine {
 	ctx := t.Context()
 	opts.Executable = cmp.Or(opts.Executable, chrometest.Path())
 	opts.Headless = true
-	opts.UserDataDir = browserProfileDir(t)
+	if opts.UserDataDir == "" {
+		opts.UserDataDir = browserProfileDir(t)
+	}
 	opts.NoSandbox = true
-	opts.BrowserDir = cmp.Or(opts.BrowserDir, testBrowserDir)
+	opts.BrowserDir = cmp.Or(opts.BrowserDir, testBrowserDir(t))
 	var eng engine
 	err := withStartupSlot(func() (err error) {
 		eng, err = stagehandLauncher{}.Launch(ctx, opts)
@@ -191,7 +208,8 @@ func TestSleeperHelper(t *testing.T) {
 		t.Skip("helper process")
 	}
 	if role == "tree" {
-		child := exec.Command(os.Args[0], "-test.run=^TestSleeperHelper$")
+		// The child is started as a Chrome helper is, with its --type.
+		child := exec.Command(os.Args[0], "-test.run=^TestSleeperHelper$", "--", "--type=sleeper")
 		child.Env = append(os.Environ(), sleeperHelperEnv+"=sleeper")
 		require.NoError(t, child.Start())
 		fmt.Printf("SLEEPER %d\n", child.Process.Pid)
@@ -254,7 +272,7 @@ func TestStagehandActRecordsReplayableActions(t *testing.T) {
 	model := &shopModel{}
 	eng := launchShop(t, model)
 
-	outcome, err := eng.Act(t.Context(), "Click the Submit button", nil, time.Minute)
+	outcome, err := eng.Act(t.Context(), "Click the Submit button", nil, nil, time.Minute)
 	require.NoError(t, err)
 	require.True(t, outcome.Success, outcome.Message)
 	require.NotEmpty(t, outcome.Actions)
@@ -373,7 +391,7 @@ func TestStagehandReplayMissesShiftedElement(t *testing.T) {
 
 	eng := launchBrowser(t, launchOptions{Generate: treeModel(where(buttonNamed("Save")), "click")})
 	require.NoError(t, eng.Goto(t.Context(), savePage(false), time.Minute))
-	outcome, err := eng.Act(t.Context(), "Click Save", nil, time.Minute)
+	outcome, err := eng.Act(t.Context(), "Click Save", nil, nil, time.Minute)
 	require.NoError(t, err)
 	require.True(t, outcome.Success, outcome.Message)
 	require.Len(t, outcome.Actions, 1)
@@ -412,7 +430,7 @@ func TestStagehandReplayMissesShiftedSelect(t *testing.T) {
 
 	eng := launchBrowser(t, launchOptions{Generate: treeModel(where(selectOffering("7000万円未満")), "selectOptionFromDropdown", "7000万円未満")})
 	require.NoError(t, eng.Goto(t.Context(), priceForm(false), time.Minute))
-	outcome, err := eng.Act(t.Context(), "Choose 7000万円未満 as the upper price", nil, time.Minute)
+	outcome, err := eng.Act(t.Context(), "Choose 7000万円未満 as the upper price", nil, nil, time.Minute)
 	require.NoError(t, err)
 	require.True(t, outcome.Success, outcome.Message)
 	require.Len(t, outcome.Actions, 1)
@@ -459,7 +477,7 @@ func TestStagehandReplayMissesShiftedRow(t *testing.T) {
 	}
 	eng := launchBrowser(t, launchOptions{Generate: treeModel(betaDelete, "click")})
 	require.NoError(t, eng.Goto(t.Context(), deleteList("Alpha", "Beta"), time.Minute))
-	outcome, err := eng.Act(t.Context(), "Delete Beta", nil, time.Minute)
+	outcome, err := eng.Act(t.Context(), "Delete Beta", nil, nil, time.Minute)
 	require.NoError(t, err)
 	require.True(t, outcome.Success, outcome.Message)
 	require.Len(t, outcome.Actions, 1)
@@ -480,7 +498,7 @@ func TestStagehandReplayMissesShiftedRow(t *testing.T) {
 	// A Delete alone in its list when recorded has no row to be told apart
 	// by, so a row added before it makes the replay miss.
 	require.NoError(t, eng.Goto(t.Context(), deleteList("Beta"), time.Minute))
-	outcome, err = eng.Act(t.Context(), "Delete Beta", nil, time.Minute)
+	outcome, err = eng.Act(t.Context(), "Delete Beta", nil, nil, time.Minute)
 	require.NoError(t, err)
 	require.True(t, outcome.Success, outcome.Message)
 	require.NoError(t, eng.Goto(t.Context(), deleteList("Alpha", "Beta"), time.Minute))
@@ -491,16 +509,23 @@ func TestStagehandReplayMissesShiftedRow(t *testing.T) {
 }
 
 // An act whose model picks an option the select does not offer does not
-// complete, though the runtime reports success for it.
+// complete, though the runtime reports success for it. Its message names
+// the value the option's variable was given, unless that value is secret.
 func TestStagehandActMissingOption(t *testing.T) {
 	t.Parallel()
 
-	eng := launchBrowser(t, launchOptions{Generate: treeModel(where(selectOffering("7000万円未満")), "selectOptionFromDropdown", "8000万円未満")})
+	eng := launchBrowser(t, launchOptions{Generate: treeModel(where(selectOffering("7000万円未満")), "selectOptionFromDropdown", "%upper%")})
 	require.NoError(t, eng.Goto(t.Context(), priceForm(false), time.Minute))
-	outcome, err := eng.Act(t.Context(), "Choose 8000万円未満 as the upper price", nil, time.Minute)
+	upper := map[string]string{"upper": "8000万円未満"}
+	outcome, err := eng.Act(t.Context(), "Choose %upper% as the upper price", upper, func(string) bool { return false }, time.Minute)
 	require.NoError(t, err)
 	assert.False(t, outcome.Success)
-	assert.Contains(t, outcome.Message, `"8000万円未満"`)
+	assert.Equal(t, `the select offers no option "8000万円未満", the value of "%upper%"; it offers "上限なし", "7000万円未満"`, outcome.Message)
+
+	outcome, err = eng.Act(t.Context(), "Choose %upper% as the upper price", upper, func(string) bool { return true }, time.Minute)
+	require.NoError(t, err)
+	assert.False(t, outcome.Success)
+	assert.NotContains(t, outcome.Message, "8000万円未満")
 }
 
 // servePerPage serves a list whose results-per-page select reloads the page
@@ -634,6 +659,480 @@ func TestStagehandWaitsForThePageAPressOpens(t *testing.T) {
 	assert.Contains(t, text, "Welcome back", "the greeting the home page fetched")
 }
 
+// serveFramedSearch serves a page built of frames, as older sites are,
+// whose menu frame posts a search into the content frame: Search at once,
+// Search later a moment after it is pressed, Search with notice while a
+// window it opens says to wait, which the results close, and Search when
+// free a moment after it is pressed too, though the page is busy for a
+// second first. The results are answered a moment after the search is
+// posted.
+func serveFramedSearch(t *testing.T) string {
+	t.Helper()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		switch r.URL.Path {
+		case "/":
+			_, _ = io.WriteString(w, `<frameset cols="200,*"><frame src="/menu"><frame name="main" src="/home"></frameset>`)
+		case "/menu":
+			_, _ = io.WriteString(w, `<form id="search" method="post" action="/results" target="main"></form>
+<button onclick="document.getElementById('search').submit()">Search</button>
+<button onclick="setTimeout(() => document.getElementById('search').submit(), 200)">Search later</button>
+<button onclick="top.notice = window.open('/wait', 'notice', 'width=300,height=100'); document.getElementById('search').submit()">Search with notice</button>
+<button onclick="setTimeout(() => document.getElementById('search').submit(), 200); setTimeout(() => { for (const end = Date.now() + 1000; Date.now() < end;); }, 100)">Search when free</button>`)
+		case "/home":
+			_, _ = io.WriteString(w, "<p>Home</p>")
+		case "/wait":
+			_, _ = io.WriteString(w, "<p>Searching</p>")
+		case "/results":
+			time.Sleep(1500 * time.Millisecond)
+			_, _ = io.WriteString(w, `<p>Road repair</p><script>if (top.notice) top.notice.close()</script>`)
+		}
+	}))
+	t.Cleanup(server.Close)
+	return server.URL
+}
+
+// A press that posts a form into another frame waits for the frame to load
+// the answer, so the next operation reads the results rather than the
+// frame as it was: a press replayed, one an act performs after its model
+// took a while to answer, which posts a moment after the act returns, one
+// that opens a window, which the browser then shows in front, and one whose
+// post waits out a page busy for longer than the page is watched.
+func TestStagehandWaitsForTheFrameAPressLoads(t *testing.T) {
+	t.Parallel()
+
+	replayPress := func(selector string) func(context.Context, engine) error {
+		return func(ctx context.Context, eng engine) error {
+			replayed, err := eng.Replay(ctx, recordedAction{Selector: selector, Method: "click"}, nil, time.Minute)
+			if err == nil && !replayed {
+				err = errors.New("the press was not replayed")
+			}
+			return err
+		}
+	}
+	// The model answers after the page has long been quiet.
+	slowModel := func(generate generateFunc) generateFunc {
+		return func(ctx context.Context, req generateRequest) (generateResponse, error) {
+			select {
+			case <-ctx.Done():
+				return generateResponse{}, ctx.Err()
+			case <-time.After(time.Second):
+			}
+			return generate(ctx, req)
+		}
+	}
+	for name, tc := range map[string]struct {
+		generate generateFunc
+		press    func(context.Context, engine) error
+	}{
+		"replay": {
+			generate: (&shopModel{}).generate,
+			press:    replayPress("xpath=/html[1]/frameset[1]/frame[1]/html[1]/body[1]/button[1]"),
+		},
+		"window": {
+			generate: (&shopModel{}).generate,
+			press:    replayPress("xpath=/html[1]/frameset[1]/frame[1]/html[1]/body[1]/button[3]"),
+		},
+		"busy": {
+			generate: (&shopModel{}).generate,
+			press:    replayPress("xpath=/html[1]/frameset[1]/frame[1]/html[1]/body[1]/button[4]"),
+		},
+		"act": {
+			generate: slowModel(treeModel(where(buttonNamed("Search later")), "click")),
+			press: func(ctx context.Context, eng engine) error {
+				outcome, err := eng.Act(ctx, "Click Search later", nil, nil, time.Minute)
+				if err == nil && !outcome.Success {
+					err = errors.New(outcome.Message)
+				}
+				return err
+			},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			eng := launchBrowser(t, launchOptions{Generate: tc.generate})
+			require.NoError(t, eng.Goto(t.Context(), serveFramedSearch(t), time.Minute))
+			// A press returns once the page has settled, long before the wait
+			// for it would give up.
+			eng.(*stagehandEngine).settleWait = time.Minute
+
+			began := time.Now()
+			require.NoError(t, tc.press(t.Context(), eng))
+			assert.Less(t, time.Since(began), 20*time.Second, "the press waited out the settle limit")
+			snap, err := eng.Snapshot(t.Context())
+			require.NoError(t, err)
+			assert.Contains(t, snap.Tree, "Road repair", "the results the search loaded")
+		})
+	}
+}
+
+// serveWindowedSearch serves a site built of frames that opens windows as
+// older sites do. Search writes a "searching" window in place and posts
+// into the content frame, whose answer comes once answer returns, or the
+// server stops, and closes the window as it loads; Search for details opens a details window that
+// stays while it posts the same search. Choose region opens a window to tick
+// regions in, which stays until Register gives them to the menu and closes
+// it. Mark marks the menu. Search shortly writes the "searching" window and
+// posts a moment later, as a site that draws the window first does.
+func serveWindowedSearch(t *testing.T, answer func(stopped context.Context)) string {
+	t.Helper()
+	stopped, stop := context.WithCancel(context.Background())
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		switch r.URL.Path {
+		case "/":
+			_, _ = io.WriteString(w, `<script>
+function openSearching() {
+	top.searching = window.open("/blank", "searching", "width=320,height=120");
+	top.searching.document.write("<title>Searching</title><p>Searching, please wait</p><input name='indicator'>");
+	top.searching.document.close();
+}
+function closeSearching() { if (top.searching) top.searching.close(); }
+</script><frameset cols="200,*"><frame src="/menu"><frame name="main" src="/home"></frameset>`)
+		case "/menu":
+			_, _ = io.WriteString(w, `<form id="search" method="post" action="/results" target="main"></form>
+<p id="region">No region</p>
+<button onclick="top.openSearching(); document.getElementById('search').submit()">Search</button>
+<button onclick="window.open('/regions', 'regions', 'width=800,height=600')">Choose region</button>
+<button onclick="window.open('/details', 'details', 'width=800,height=600'); document.getElementById('search').submit()">Search for details</button>
+<button onclick="document.getElementById('region').textContent = 'Marked'">Mark</button>
+<button onclick="top.openSearching(); setTimeout(() => document.getElementById('search').submit(), 200)">Search shortly</button>
+<script>function setRegion(name) { document.getElementById('region').textContent = name; }</script>`)
+		case "/regions":
+			_, _ = io.WriteString(w, `<title>Regions</title><label><input type="checkbox" value="Chiba">Chiba</label>
+<label><input type="checkbox" value="Funabashi">Funabashi</label>
+<button onclick="opener.setRegion([...document.querySelectorAll('input:checked')].map(box => box.value).join(', ')); window.close()">Register</button>`)
+		case "/details":
+			_, _ = io.WriteString(w, "<title>Details</title><p>Details of the bid</p>")
+		case "/home":
+			_, _ = io.WriteString(w, "<p>Home</p>")
+		case "/results":
+			answer(stopped)
+			_, _ = io.WriteString(w, `<body onload="top.closeSearching()"><p>Road repair</p><button onclick="this.textContent = 'Opened'">Open</button></body>`)
+		}
+	}))
+	t.Cleanup(server.Close)
+	// The server closes once its handlers return, so they stop waiting first.
+	t.Cleanup(stop)
+	return server.URL
+}
+
+// answerAfter returns an answer of serveWindowedSearch that comes after
+// delay.
+func answerAfter(delay time.Duration) func(context.Context) {
+	return func(stopped context.Context) {
+		select {
+		case <-time.After(delay):
+		case <-stopped.Done():
+		}
+	}
+}
+
+// gatedAnswer returns an answer of serveWindowedSearch that comes once
+// release is called.
+func gatedAnswer() (answer func(context.Context), release func()) {
+	gate := make(chan struct{})
+	answer = func(stopped context.Context) {
+		select {
+		case <-gate:
+		case <-stopped.Done():
+		}
+	}
+	return answer, sync.OnceFunc(func() { close(gate) })
+}
+
+// windowedSearchPress replays a press on a button of serveWindowedSearch's
+// menu frame, given by its position.
+func windowedSearchPress(ctx context.Context, eng engine, button int, timeout time.Duration) error {
+	selector := fmt.Sprintf("xpath=/html[1]/frameset[1]/frame[1]/html[1]/body[1]/button[%d]", button)
+	replayed, err := eng.Replay(ctx, recordedAction{Selector: selector, Method: "click"}, nil, timeout)
+	if err == nil && !replayed {
+		err = errors.New("the press was not replayed")
+	}
+	return err
+}
+
+// A "searching" window a search opens, which its answer closes, is not the
+// page the operations after the search work on, even when the answer takes
+// longer than a page takes to settle: the search waits for the answer, and
+// the snapshot, page text, extract, and act that follow read the results.
+func TestStagehandWorksBehindASearchingWindow(t *testing.T) {
+	t.Parallel()
+
+	act := treeModel(where(buttonNamed("Open")), "click")
+	model := func(ctx context.Context, req generateRequest) (generateResponse, error) {
+		if !strings.Contains(string(req.Schema), `"found"`) {
+			return act(ctx, req)
+		}
+		text := ""
+		for _, message := range req.Messages {
+			text += message.Text
+		}
+		return generateResponse{JSON: json.RawMessage(fmt.Sprintf(`{"found":%t}`, strings.Contains(text, "Road repair")))}, nil
+	}
+	eng := launchBrowser(t, launchOptions{Generate: model})
+	require.NoError(t, eng.Goto(t.Context(), serveWindowedSearch(t, answerAfter(1500*time.Millisecond)), time.Minute))
+	eng.(*stagehandEngine).settleWait = 200 * time.Millisecond
+
+	began := time.Now()
+	require.NoError(t, windowedSearchPress(t.Context(), eng, 1, time.Minute))
+	assert.Less(t, time.Since(began), 20*time.Second, "the search waited out its timeout")
+	snap, err := eng.Snapshot(t.Context())
+	require.NoError(t, err)
+	assert.Contains(t, snap.Tree, "Road repair", "the outline of the results")
+	assert.NotContains(t, snap.Tree, "Searching")
+	text, err := eng.PageText(t.Context())
+	require.NoError(t, err)
+	assert.Contains(t, text, "Road repair", "the text an expect reads")
+	found, err := eng.Extract(t.Context(), "Whether the page lists Road repair", json.RawMessage(`{"type":"object","properties":{"found":{"type":"boolean"}}}`), time.Minute)
+	require.NoError(t, err)
+	assert.JSONEq(t, `{"found":true}`, string(found), "what an extract reads")
+	outcome, err := eng.Act(t.Context(), "Click Open", nil, nil, time.Minute)
+	require.NoError(t, err)
+	require.True(t, outcome.Success, outcome.Message)
+	text, err = eng.PageText(t.Context())
+	require.NoError(t, err)
+	assert.Contains(t, text, "Opened", "the press the act made on the results")
+}
+
+// A search that posts a moment after its "searching" window opens waits for
+// the answer too, though the window is in front before the post begins.
+func TestStagehandWaitsForAPostAfterItsWindow(t *testing.T) {
+	t.Parallel()
+
+	eng := launchBrowser(t, launchOptions{Generate: (&shopModel{}).generate})
+	require.NoError(t, eng.Goto(t.Context(), serveWindowedSearch(t, answerAfter(1500*time.Millisecond)), time.Minute))
+
+	require.NoError(t, windowedSearchPress(t.Context(), eng, 5, time.Minute))
+	text, err := eng.PageText(t.Context())
+	require.NoError(t, err)
+	assert.Contains(t, text, "Road repair", "the results the post loaded")
+}
+
+// A search whose answer outlasts its timeout returns when the timeout ends,
+// and the operations that follow, a later press too, work on the page that
+// searched while the "searching" window is still up, until the answer
+// closes it.
+func TestStagehandSearchingWindowWaitEndsWithTimeout(t *testing.T) {
+	t.Parallel()
+
+	eng := launchBrowser(t, launchOptions{Generate: (&shopModel{}).generate})
+	answer, release := gatedAnswer()
+	require.NoError(t, eng.Goto(t.Context(), serveWindowedSearch(t, answer), time.Minute))
+	eng.(*stagehandEngine).settleWait = 200 * time.Millisecond
+
+	timeout := time.Second
+	began := time.Now()
+	require.NoError(t, windowedSearchPress(t.Context(), eng, 1, timeout))
+	// An operation is abandoned callTimeoutSlack after its timeout at the
+	// latest.
+	assert.Less(t, time.Since(began), timeout+callTimeoutSlack, "the search waited past its timeout")
+	snap, err := eng.Snapshot(t.Context())
+	require.NoError(t, err)
+	assert.Contains(t, snap.Tree, "Choose region", "the page that searched")
+	assert.NotContains(t, snap.Tree, "Searching")
+	require.NoError(t, windowedSearchPress(t.Context(), eng, 4, timeout), "a press on the page that searched")
+	text, err := eng.PageText(t.Context())
+	require.NoError(t, err)
+	assert.Contains(t, text, "Marked")
+	release()
+	require.Eventually(t, func() bool {
+		text, err := eng.PageText(t.Context())
+		return err == nil && strings.Contains(text, "Road repair")
+	}, 20*time.Second, 100*time.Millisecond, "the results, once they came")
+}
+
+// A window that stays open is a page to work on: one a press opens without
+// loading anything else, such as a list of regions to tick and register,
+// and one a press opens while its page loads, once that load has ended.
+func TestStagehandWorksInAWindowThatStays(t *testing.T) {
+	t.Parallel()
+
+	t.Run("dialog", func(t *testing.T) {
+		t.Parallel()
+		eng := launchBrowser(t, launchOptions{Generate: (&shopModel{}).generate})
+		require.NoError(t, eng.Goto(t.Context(), serveWindowedSearch(t, answerAfter(0)), time.Minute))
+
+		require.NoError(t, windowedSearchPress(t.Context(), eng, 2, time.Minute))
+		snap, err := eng.Snapshot(t.Context())
+		require.NoError(t, err)
+		assert.Contains(t, snap.Tree, "Register", "the window of regions")
+		document, err := eng.DocumentID(t.Context())
+		require.NoError(t, err)
+		// Register closes the window, which can end its click before the
+		// click reports back; the operator judges that by the document.
+		op := &operator{eng: eng}
+		replayed, err := op.replay(t.Context(), []recordedAction{
+			{Selector: "xpath=/html[1]/body[1]/label[2]/input[1]", Method: "click"},
+			{Selector: "xpath=/html[1]/body[1]/button[1]", Method: "click"},
+		}, document, time.Minute)
+		require.NoError(t, err)
+		require.Equal(t, 2, replayed)
+		text, err := eng.PageText(t.Context())
+		require.NoError(t, err)
+		assert.Contains(t, text, "Funabashi", "the region the window registered")
+	})
+	t.Run("details", func(t *testing.T) {
+		t.Parallel()
+		eng := launchBrowser(t, launchOptions{Generate: (&shopModel{}).generate})
+		require.NoError(t, eng.Goto(t.Context(), serveWindowedSearch(t, answerAfter(1500*time.Millisecond)), time.Minute))
+		eng.(*stagehandEngine).settleWait = 200 * time.Millisecond
+
+		require.NoError(t, windowedSearchPress(t.Context(), eng, 3, time.Minute))
+		text, err := eng.PageText(t.Context())
+		require.NoError(t, err)
+		assert.Contains(t, text, "Details of the bid", "the window the search left open")
+	})
+}
+
+// serveClosingWindow serves a page whose Choose region button opens a
+// window of regions. The window's Register button gives a region to the
+// page and returns only once closeWindow, which the server calls when
+// Register asks, has closed the window. The browser then reports the
+// window closed before it answers the press, as it can for a window whose
+// button closes it.
+func serveClosingWindow(t *testing.T, closeWindow func() error) string {
+	t.Helper()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		switch r.URL.Path {
+		case "/":
+			_, _ = io.WriteString(w, `<p id="region">No region</p>
+<button onclick="window.open('/regions', 'regions', 'width=800,height=600')">Choose region</button>
+<script>function setRegion(name) { document.getElementById('region').textContent = name; }</script>`)
+		case "/regions":
+			// A synchronous request holds the press until the window closed.
+			_, _ = io.WriteString(w, `<title>Regions</title>
+<button onclick="opener.setRegion('Chiba'); const close = new XMLHttpRequest(); close.open('GET', '/close', false); close.send()">Register</button>`)
+		case "/close":
+			if err := closeWindow(); err != nil {
+				t.Errorf("close the window of regions: %v", err)
+			}
+		}
+	}))
+	t.Cleanup(server.Close)
+	return server.URL
+}
+
+// A press that closes its window completes, even when the browser reports
+// the window closed before it answers the press, and the operations after
+// it work on the page that opened the window: a press replayed, and one an
+// act performs.
+func TestStagehandPressClosesItsWindow(t *testing.T) {
+	t.Parallel()
+
+	// Choose region on the page and Register in the window are each the
+	// first button.
+	replayFirstButton := func(ctx context.Context, eng engine) (bool, error) {
+		return eng.Replay(ctx, recordedAction{Selector: "xpath=/html[1]/body[1]/button[1]", Method: "click"}, nil, time.Minute)
+	}
+	for name, register := range map[string]func(context.Context, engine) (bool, error){
+		"replay": replayFirstButton,
+		"act": func(ctx context.Context, eng engine) (bool, error) {
+			outcome, err := eng.Act(ctx, "Click Register", nil, nil, time.Minute)
+			return outcome.Success, err
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			eng := launchBrowser(t, launchOptions{Generate: treeModel(where(buttonNamed("Register")), "click")})
+			closeRegions := func() error {
+				browserContext, err := eng.(*stagehandEngine).browser.Context()
+				if err != nil {
+					return err
+				}
+				pages, err := browserContext.Pages(t.Context())
+				if err != nil {
+					return err
+				}
+				for _, page := range pages {
+					if ref := page.Ref(); ref.URL != nil && strings.HasSuffix(*ref.URL, "/regions") {
+						return page.Close(t.Context())
+					}
+				}
+				return errors.New("no window of regions is open")
+			}
+			require.NoError(t, eng.Goto(t.Context(), serveClosingWindow(t, closeRegions), time.Minute))
+			opened, err := replayFirstButton(t.Context(), eng)
+			require.NoError(t, err)
+			require.True(t, opened, "the press on Choose region")
+
+			registered, err := register(t.Context(), eng)
+			require.NoError(t, err)
+			require.True(t, registered, "the press on Register")
+			text, err := eng.PageText(t.Context())
+			require.NoError(t, err)
+			assert.Contains(t, text, "Chiba", "the region the window registered")
+		})
+	}
+}
+
+// serveRefreshedDetails serves a page built of frames whose Search for
+// details button opens a details window that stays and posts into the
+// content frame. The answer comes as serveWindowedSearch's does, and two
+// seconds after it loads the frame moves to a page that is not answered
+// while the server runs, as one that refreshes itself does; refreshing is
+// closed once that page is asked for.
+func serveRefreshedDetails(t *testing.T, answer func(context.Context)) (string, <-chan struct{}) {
+	t.Helper()
+	refreshing := make(chan struct{})
+	asked := sync.OnceFunc(func() { close(refreshing) })
+	stopped, stop := context.WithCancel(context.Background())
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		switch r.URL.Path {
+		case "/":
+			_, _ = io.WriteString(w, `<frameset cols="200,*"><frame src="/menu"><frame name="main" src="/home"></frameset>`)
+		case "/menu":
+			_, _ = io.WriteString(w, `<form id="search" method="post" action="/results" target="main"></form>
+<button onclick="window.open('/details', 'details', 'width=800,height=600'); document.getElementById('search').submit()">Search for details</button>`)
+		case "/details":
+			_, _ = io.WriteString(w, "<title>Details</title><p>Details of the bid</p>")
+		case "/home":
+			_, _ = io.WriteString(w, "<p>Home</p>")
+		case "/results":
+			answer(stopped)
+			_, _ = io.WriteString(w, `<p>Road repair</p><script>onload = () => setTimeout(() => location.assign("/refresh"), 2000)</script>`)
+		case "/refresh":
+			asked()
+			<-stopped.Done()
+		}
+	}))
+	t.Cleanup(server.Close)
+	// The server closes once its handlers return, so they stop waiting first.
+	t.Cleanup(stop)
+	return server.URL, refreshing
+}
+
+// A window held while its opener loads what the press began is let go
+// once that load has ended and the quiet period passed, even when no
+// operation looked at it then: a load its opener begins later of its own
+// accord does not hold it again.
+func TestStagehandHeldWindowLetGoAfterItsLoad(t *testing.T) {
+	t.Parallel()
+
+	eng := launchBrowser(t, launchOptions{Generate: (&shopModel{}).generate})
+	answer, release := gatedAnswer()
+	site, refreshing := serveRefreshedDetails(t, answer)
+	require.NoError(t, eng.Goto(t.Context(), site, time.Minute))
+	eng.(*stagehandEngine).settleWait = 200 * time.Millisecond
+
+	// The press ends with its timeout while the window is still held.
+	require.NoError(t, windowedSearchPress(t.Context(), eng, 1, time.Second))
+	release()
+	select {
+	case <-refreshing:
+	case <-t.Context().Done():
+		t.Fatal("the content frame never refreshed")
+	}
+	// Reading the page does not hold the window again.
+	for range 2 {
+		text, err := eng.PageText(t.Context())
+		require.NoError(t, err)
+		assert.Contains(t, text, "Details of the bid", "the window that stayed")
+	}
+}
+
 // menuPage adds an Approve button once its menu is opened.
 const menuPage = `<p id="status">pending</p>
 <button onclick="openMenu()">Open menu</button>
@@ -676,7 +1175,7 @@ func TestStagehandActPerformsOneAction(t *testing.T) {
 	eng := launchBrowser(t, launchOptions{Generate: model})
 	require.NoError(t, eng.Goto(t.Context(), "data:text/html,"+url.PathEscape(menuPage), 30*time.Second))
 
-	outcome, err := eng.Act(t.Context(), "Open the menu", nil, time.Minute)
+	outcome, err := eng.Act(t.Context(), "Open the menu", nil, nil, time.Minute)
 	require.NoError(t, err)
 	require.True(t, outcome.Success, outcome.Message)
 	assert.Len(t, outcome.Actions, 1)
@@ -718,6 +1217,45 @@ func TestSessionLost(t *testing.T) {
 		lost := sessionLost(tc.result, tc.err)
 		assert.Equal(t, tc.lost, errors.Is(lost, errPageSessionLost), name)
 		assert.Equal(t, tc.context, errors.Is(lost, errPageContextLost), name)
+	}
+}
+
+// A read whose script context a new document replaced runs once more after
+// that document settles, and reports errPageContextLost only when the second
+// run loses its context too. Other failures return at once, as they are.
+func TestRereadOnNewDocument(t *testing.T) {
+	t.Parallel()
+
+	lost := fmt.Errorf("evaluate: %w", &stagehand.RPCError{Code: -32000, Message: "-32000 Cannot find context with specified id"})
+	detached := &stagehand.RPCError{Code: -32001, Message: "-32001 Session with given id not found."}
+	for name, tc := range map[string]struct {
+		// reads are what each run of the read returns; nil reads the page.
+		reads   []error
+		settled bool
+		err     error
+	}{
+		"lost once":            {reads: []error{lost, nil}, settled: true},
+		"lost twice":           {reads: []error{lost, lost}, settled: true, err: errPageContextLost},
+		"lost, then detached":  {reads: []error{lost, detached}, settled: true, err: detached},
+		"detached":             {reads: []error{detached}, err: detached},
+		"read at the first go": {reads: []error{nil}},
+	} {
+		runs, settled := 0, false
+		raw, err := rereadOnNewDocument(func() (json.RawMessage, error) {
+			runs++
+			if read := tc.reads[runs-1]; read != nil {
+				return nil, read
+			}
+			return json.RawMessage(`"Saved"`), nil
+		}, func() { settled = true })
+		assert.Equal(t, len(tc.reads), runs, name)
+		assert.Equal(t, tc.settled, settled, name)
+		if tc.err != nil {
+			assert.ErrorIs(t, err, tc.err, name)
+			continue
+		}
+		assert.NoError(t, err, name)
+		assert.JSONEq(t, `"Saved"`, string(raw), name)
 	}
 }
 
@@ -784,7 +1322,7 @@ func TestStagehandReattachAfterProcessExit(t *testing.T) {
 	require.NoError(t, err)
 	assert.True(t, strings.HasPrefix(pageURL, "data:text/html"), pageURL)
 
-	outcome, err := eng.Act(t.Context(), "Click the Submit button", nil, time.Minute)
+	outcome, err := eng.Act(t.Context(), "Click the Submit button", nil, nil, time.Minute)
 	require.NoError(t, err)
 	assert.True(t, outcome.Success, outcome.Message)
 
@@ -792,6 +1330,100 @@ func TestStagehandReattachAfterProcessExit(t *testing.T) {
 	require.Eventually(t, func() bool {
 		return browserhost.Probe(context.Background(), handle.CDPURL) != nil
 	}, 10*time.Second, 200*time.Millisecond, "closing terminates the browser")
+}
+
+// The runtime tries once to open its socket to the browser, and a host can
+// refuse that try, so one refusal must not fail the step.
+func TestStagehandStartsAfterItsSocketFailsToOpen(t *testing.T) {
+	t.Parallel()
+
+	model := &shopModel{}
+	var eng engine
+	handle, sockets := refusingRuntimeSockets(t, 1)
+	err := withStartupSlot(func() (err error) {
+		eng, err = stagehandLauncher{}.Reattach(t.Context(), handle, launchOptions{Generate: model.generate})
+		return err
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = eng.Close(context.WithoutCancel(t.Context())) })
+	assert.Greater(t, sockets.Load(), int32(1), "the runtime opened a socket after the refusal")
+
+	require.NoError(t, eng.Goto(t.Context(), serveShop(t), time.Minute))
+	outcome, err := eng.Act(t.Context(), "Click the Submit button", nil, nil, time.Minute)
+	require.NoError(t, err)
+	assert.True(t, outcome.Success, outcome.Message)
+}
+
+// A browser that keeps refusing fails the start, within a bound.
+func TestStagehandStartGivesUpOnARefusingBrowser(t *testing.T) {
+	t.Parallel()
+
+	handle, sockets := refusingRuntimeSockets(t, runtimeStartAttempts+1)
+	err := withStartupSlot(func() error {
+		_, err := stagehandLauncher{}.Reattach(t.Context(), handle, launchOptions{Generate: (&shopModel{}).generate})
+		return err
+	})
+	require.ErrorContains(t, err, runtimeSocketFailure)
+	assert.Equal(t, int32(runtimeStartAttempts), sockets.Load())
+}
+
+// refusingRuntimeSockets starts a browser and returns a handle to it through a
+// proxy that refuses the runtime's first sockets. The returned count covers
+// every socket the runtime tried to open.
+func refusingRuntimeSockets(t *testing.T, refused int32) (browserHandle, *atomic.Int32) {
+	t.Helper()
+	launched := launchBrowser(t, launchOptions{Generate: (&shopModel{}).generate})
+	handle := launched.Handle()
+	require.NoError(t, launched.Detach(t.Context()))
+	// A running worker keeps the socket it has. A new one opens its own.
+	stopRuntimeWorker(t, handle)
+
+	browserURL, err := url.Parse(handle.CDPURL)
+	require.NoError(t, err)
+	forward := httputil.NewSingleHostReverseProxy(browserURL)
+	sockets := new(atomic.Int32)
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Of the browser's clients, only the runtime connects from the extension.
+		if strings.HasPrefix(r.Header.Get("Origin"), "chrome-extension://") && sockets.Add(1) <= refused {
+			http.Error(w, "refused", http.StatusServiceUnavailable)
+			return
+		}
+		forward.ServeHTTP(w, r)
+	}))
+	t.Cleanup(proxy.Close)
+	handle.CDPURL = proxy.URL
+	return handle, sockets
+}
+
+// stopRuntimeWorker ends the runtime's service worker, as the browser does to
+// a worker left idle.
+func stopRuntimeWorker(t *testing.T, handle browserHandle) {
+	t.Helper()
+	get := func(path string) []byte {
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, handle.CDPURL+path, nil)
+		require.NoError(t, err)
+		resp, err := http.DefaultClient.Do(req)
+		require.NoError(t, err)
+		defer func() { _ = resp.Body.Close() }()
+		body, err := io.ReadAll(resp.Body)
+		require.NoError(t, err)
+		require.Equal(t, http.StatusOK, resp.StatusCode, string(body))
+		return body
+	}
+	var targets []struct {
+		ID   string `json:"id"`
+		Type string `json:"type"`
+		URL  string `json:"url"`
+	}
+	require.NoError(t, json.Unmarshal(get("/json/list"), &targets))
+	workers := 0
+	for _, target := range targets {
+		if target.Type == "service_worker" && strings.HasPrefix(target.URL, "chrome-extension://"+handle.ExtensionID+"/") {
+			get("/json/close/" + target.ID)
+			workers++
+		}
+	}
+	require.Positive(t, workers, "the browser lists the runtime's worker")
 }
 
 const reportBody = "id,total\n1,10\n2,20\n"
@@ -845,7 +1477,7 @@ func TestStagehandWaitsForDownloads(t *testing.T) {
 	eng := launchBrowser(t, launchOptions{DownloadsDir: downloads, Generate: reportModel})
 	require.NoError(t, eng.Goto(t.Context(), serveReport(t), time.Minute))
 
-	outcome, err := eng.Act(t.Context(), "Click the Download report link", nil, time.Minute)
+	outcome, err := eng.Act(t.Context(), "Click the Download report link", nil, nil, time.Minute)
 	require.NoError(t, err)
 	require.True(t, outcome.Success, outcome.Message)
 
@@ -855,6 +1487,119 @@ func TestStagehandWaitsForDownloads(t *testing.T) {
 	data, err := os.ReadFile(filepath.Join(downloads, "report.csv"))
 	require.NoError(t, err)
 	assert.Equal(t, reportBody, string(data))
+}
+
+// serveLoads serves a page that names its path, the report as a download,
+// an answer with no content, and an answer that closes the connection
+// unanswered, for which the browser shows its error page.
+func serveLoads(t *testing.T) string {
+	t.Helper()
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = io.WriteString(w, "<!doctype html><title>Loads</title><p>page "+r.URL.Path+"</p>")
+	})
+	mux.HandleFunc("/report.csv", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/csv")
+		w.Header().Set("Content-Disposition", `attachment; filename="report.csv"`)
+		_, _ = io.WriteString(w, reportBody)
+	})
+	mux.HandleFunc("/empty", func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	})
+	mux.HandleFunc("/unanswered", func(w http.ResponseWriter, _ *http.Request) {
+		conn, _, err := w.(http.Hijacker).Hijack()
+		if err == nil {
+			_ = conn.Close()
+		}
+	})
+	server := httptest.NewServer(mux)
+	t.Cleanup(server.Close)
+	return server.URL
+}
+
+// A goto ends when its load does. One that brings no document, a download
+// or an answer with no content, returns as soon as the browser reports it
+// and leaves the page where it was; the download is saved. One that brings
+// a document returns once it is parsed, the browser's error page for an
+// address that cannot be reached included.
+func TestStagehandGotoEndsWithItsLoad(t *testing.T) {
+	t.Parallel()
+
+	downloads := t.TempDir()
+	eng := launchBrowser(t, launchOptions{DownloadsDir: downloads, Generate: reportModel})
+	site := serveLoads(t)
+	// A load that never reports would wait out this timeout and fail.
+	const timeout = 30 * time.Second
+	require.NoError(t, eng.Goto(t.Context(), site+"/start", timeout))
+
+	for path, want := range map[string][]string{"/report.csv": {"report.csv"}, "/empty": {}} {
+		began := time.Now()
+		require.NoError(t, eng.Goto(t.Context(), site+path, timeout), path)
+		assert.Less(t, time.Since(began), timeout/2, path)
+		current, err := eng.CurrentURL(t.Context())
+		require.NoError(t, err)
+		assert.Equal(t, site+"/start", current, "%s leaves the page where it was", path)
+		// Without a grace, only a download already seen to begin is waited
+		// for, as a session waits after a goto.
+		names, err := eng.WaitForDownloads(t.Context(), 0, time.Minute)
+		require.NoError(t, err)
+		assert.Equal(t, want, names, path)
+	}
+
+	// The code an error page names varies by platform, as where Chrome
+	// probes DNS, so only that the error page shows is checked; each load
+	// starts from a page, which names none.
+	for _, target := range []string{"http://dagu-test.invalid/", site + "/unanswered"} {
+		require.NoError(t, eng.Goto(t.Context(), site+"/start", timeout))
+		require.NoError(t, eng.Goto(t.Context(), target, timeout), target)
+		page, err := eng.PageOutcome(t.Context())
+		require.NoError(t, err)
+		assert.NotEmpty(t, page.Code, "%s shows the browser's error page: %+v", target, page)
+	}
+
+	require.NoError(t, eng.Goto(t.Context(), site+"/next", timeout))
+	text, err := eng.PageText(t.Context())
+	require.NoError(t, err)
+	assert.Contains(t, text, "page /next")
+	// A move to a fragment keeps the document.
+	require.NoError(t, eng.Goto(t.Context(), site+"/next#part", timeout))
+	current, err := eng.CurrentURL(t.Context())
+	require.NoError(t, err)
+	assert.Equal(t, site+"/next#part", current)
+}
+
+// A goto whose load another load replaces before the site answers fails,
+// and the page shows the load that replaced it.
+func TestStagehandGotoFailsWhenItsLoadIsCancelled(t *testing.T) {
+	t.Parallel()
+
+	requested := make(chan struct{}, 1)
+	mux := http.NewServeMux()
+	mux.HandleFunc("/slow", func(_ http.ResponseWriter, r *http.Request) {
+		requested <- struct{}{}
+		// No answer comes; the browser drops the request once the load is
+		// replaced.
+		<-r.Context().Done()
+	})
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = io.WriteString(w, "<!doctype html><title>Loads</title><p>page "+r.URL.Path+"</p>")
+	})
+	server := httptest.NewServer(mux)
+	t.Cleanup(server.Close)
+	eng := launchBrowser(t, launchOptions{Generate: reportModel})
+	const timeout = 30 * time.Second
+	require.NoError(t, eng.Goto(t.Context(), server.URL+"/start", timeout))
+
+	cancelled := make(chan error, 1)
+	go func() { cancelled <- eng.Goto(t.Context(), server.URL+"/slow", timeout) }()
+	<-requested
+	require.NoError(t, eng.Goto(t.Context(), server.URL+"/next", timeout))
+	assert.ErrorContains(t, <-cancelled, "cancelled the load")
+	current, err := eng.CurrentURL(t.Context())
+	require.NoError(t, err)
+	assert.Equal(t, server.URL+"/next", current)
 }
 
 func TestStagehandPageChecks(t *testing.T) {
@@ -877,6 +1622,93 @@ func TestStagehandPageChecks(t *testing.T) {
 	visible, err = eng.SelectorVisible(t.Context(), ".row")
 	require.NoError(t, err)
 	assert.True(t, visible)
+
+	// An element inside an open shadow root is matched, by a check and by
+	// a wait.
+	shadow := `<div id="host"></div><script>document.getElementById("host").attachShadow({mode: "open"}).innerHTML = "<p id=inner>Inside</p>"</script>`
+	require.NoError(t, eng.Goto(t.Context(), "data:text/html,"+url.PathEscape(shadow), time.Minute))
+	visible, err = eng.SelectorVisible(t.Context(), "#inner")
+	require.NoError(t, err)
+	assert.True(t, visible)
+	require.NoError(t, eng.WaitForSelector(t.Context(), "#inner", 10*time.Second))
+}
+
+// serveFrames serves a page built of frames, as older sites are: a
+// frameset whose content frame is a frameset of its own, one of whose
+// frames hides its body and one adds an element a moment after it loads,
+// and a menu that holds a frame hidden by display and one hidden by
+// visibility.
+func serveFrames(t *testing.T) string {
+	t.Helper()
+	pages := map[string]string{
+		"/":          `<frameset cols="150,*"><frame src="/menu"><frame src="/main"></frameset>`,
+		"/menu":      `<p>Bid schedule</p><iframe src="/draft" style="display:none"></iframe><iframe src="/withdrawn" style="visibility:hidden"></iframe>`,
+		"/main":      `<frameset rows="40%,40%,20%"><frame src="/search"><frame src="/results"><frame src="/notice"></frameset>`,
+		"/search":    `<p>Search</p><script>setTimeout(() => document.body.insertAdjacentHTML("beforeend", "<p id=later>Ready</p>"), 2000)</script>`,
+		"/results":   `<table><tr><td>Road repair</td><td><a id="show" href="#">Show</a></td></tr></table>`,
+		"/notice":    `<body style="display:none"><p>Maintenance notice</p></body>`,
+		"/draft":     `<p id="draft">Unpublished case</p>`,
+		"/withdrawn": `<p id="withdrawn">Withdrawn case</p>`,
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		page, ok := pages[r.URL.Path]
+		if !ok {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = io.WriteString(w, page)
+	}))
+	t.Cleanup(server.Close)
+	return server.URL
+}
+
+// A page's text and elements include those of the frames it shows, nested
+// ones too, and leave out the frames it hides and a body hidden in a frame.
+func TestStagehandPageChecksReadFrames(t *testing.T) {
+	t.Parallel()
+
+	eng := launchBrowser(t, launchOptions{Generate: (&shopModel{}).generate})
+	require.NoError(t, eng.Goto(t.Context(), serveFrames(t), time.Minute))
+
+	text, err := eng.PageText(t.Context())
+	require.NoError(t, err)
+	assert.Contains(t, text, "Bid schedule")
+	assert.Contains(t, text, "Road repair")
+	for _, hidden := range []string{"Unpublished case", "Withdrawn case", "Maintenance notice"} {
+		assert.NotContains(t, text, hidden)
+	}
+
+	visible, err := eng.SelectorVisible(t.Context(), "#show")
+	require.NoError(t, err)
+	assert.True(t, visible)
+	for _, hidden := range []string{"#draft", "#withdrawn"} {
+		visible, err = eng.SelectorVisible(t.Context(), hidden)
+		require.NoError(t, err)
+		assert.False(t, visible, hidden)
+	}
+}
+
+// A wait for a CSS selector finds it in the frames the page shows too, also
+// once it appears there, and a selector that hops into frames or an XPath
+// through them is found as written. An element of a hidden frame never
+// appears.
+func TestStagehandWaitsForSelectorInFrames(t *testing.T) {
+	t.Parallel()
+
+	eng := launchBrowser(t, launchOptions{Generate: (&shopModel{}).generate})
+	require.NoError(t, eng.Goto(t.Context(), serveFrames(t), time.Minute))
+
+	for _, selector := range []string{
+		"#later",
+		"#show",
+		`frame[src="/main"] >> frame[src="/results"] >> #show`,
+		"xpath=/html[1]/frameset[1]/frame[2]/html[1]/frameset[1]/frame[2]/html[1]/body[1]/table[1]/tbody[1]/tr[1]/td[2]/a[1]",
+	} {
+		require.NoError(t, eng.WaitForSelector(t.Context(), selector, 10*time.Second), selector)
+	}
+	err := eng.WaitForSelector(t.Context(), "#draft", time.Second)
+	assert.ErrorContains(t, err, `selector "#draft" did not appear within 1s`)
 }
 
 // A document keeps its ID while it stays loaded, and loading the same URL
@@ -921,6 +1753,117 @@ func TestStagehandReportsBrowserProcess(t *testing.T) {
 	}, 10*time.Second, 200*time.Millisecond)
 }
 
+// A sign-in a browser makes stays in its profile when the browser closes,
+// so the next browser on the profile is still signed in.
+func TestStagehandCloseKeepsProfileCookies(t *testing.T) {
+	t.Parallel()
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		if r.URL.Path == "/login" {
+			http.SetCookie(w, &http.Cookie{Name: "sid", Value: "member", Path: "/", MaxAge: 3600, HttpOnly: true})
+			_, _ = io.WriteString(w, "<p>Signed in</p>")
+			return
+		}
+		if cookie, err := r.Cookie("sid"); err == nil && cookie.Value == "member" {
+			_, _ = io.WriteString(w, "<p>Welcome back</p>")
+			return
+		}
+		_, _ = io.WriteString(w, "<p>Please sign in</p>")
+	}))
+	t.Cleanup(server.Close)
+	ctx := t.Context()
+	profile := browserProfileDir(t)
+
+	first := launchBrowser(t, launchOptions{UserDataDir: profile})
+	require.NoError(t, first.Goto(ctx, server.URL+"/login", time.Minute))
+	require.NoError(t, first.Close(context.WithoutCancel(ctx)))
+
+	second := launchBrowser(t, launchOptions{UserDataDir: profile})
+	require.NoError(t, second.Goto(ctx, server.URL+"/", time.Minute))
+	text, err := second.PageText(ctx)
+	require.NoError(t, err)
+	require.Contains(t, text, "Welcome back", "the profile keeps the session cookie the first browser received")
+}
+
+// A browser ended before its runtime starts exits on request, as a closed
+// one does, so its profile records a normal exit. Chrome records another
+// exit when a signal ends it.
+func TestStartedBrowserEndsByRequest(t *testing.T) {
+	t.Parallel()
+	chrometest.Require(t)
+
+	ctx := t.Context()
+	profile := browserProfileDir(t)
+	port, err := freeLoopbackPort()
+	require.NoError(t, err)
+	var launched *stagehand.Browser
+	require.NoError(t, withStartupSlot(func() (err error) {
+		launched, err = stagehand.LaunchLocalBrowser(ctx, &stagehand.LocalBrowserLaunchOptions{
+			ExecutablePath:  chrometest.Path(),
+			Headless:        true,
+			Port:            port,
+			UserDataDir:     profile,
+			ChromiumSandbox: new(false),
+		})
+		return err
+	}))
+
+	started := startedBrowser{browser: launched, cdpURL: fmt.Sprintf("http://127.0.0.1:%d", port)}
+	require.NoError(t, started.end(ctx))
+
+	data, err := os.ReadFile(filepath.Join(profile, "Default", "Preferences"))
+	require.NoError(t, err)
+	var preferences struct {
+		Profile struct {
+			ExitType string `json:"exit_type"`
+		} `json:"profile"`
+	}
+	require.NoError(t, json.Unmarshal(data, &preferences))
+	assert.Equal(t, "Normal", preferences.Profile.ExitType)
+}
+
+// A browser that stops answering DevTools does not hold up its close: the
+// request to exit gives up, so the runtime can end the browser.
+func TestAskToExitGivesUpOnASilentBrowser(t *testing.T) {
+	t.Parallel()
+
+	started := time.Now()
+	err := askToExit(context.Background(), serveSilentBrowser(t))
+	require.ErrorIs(t, err, errBrowserUnresponsive)
+	require.Less(t, time.Since(started), exitRequestTimeout+10*time.Second)
+}
+
+// A browser asked to exit stops answering DevTools before it has finished
+// writing its profile. Exiting a launched browser returns only once its
+// process has gone, so the runtime does not end it partway through.
+func TestExitLaunchedBrowserWaitsForProcess(t *testing.T) {
+	t.Parallel()
+
+	browser := startSleeper(t)
+	reaped := make(chan struct{})
+	go func() {
+		_ = browser.Wait()
+		close(reaped)
+	}()
+	var finished atomic.Bool
+	cdpURL := serveExitingBrowser(t, func() {
+		// The browser takes a while to write its profile before it exits.
+		time.Sleep(500 * time.Millisecond)
+		finished.Store(true)
+		_ = browser.Process.Kill()
+	})
+	startedAt, _ := procutil.StartTime(browser.Process.Pid)
+
+	exitLaunchedBrowser(t.Context(), browserHandle{
+		CDPURL:           cdpURL,
+		BrowserPID:       browser.Process.Pid,
+		BrowserStartedAt: startedAt,
+	})
+	assert.True(t, finished.Load(), "returned while the browser was still exiting")
+	<-reaped
+}
+
 // dialogPage opens an alert, a confirm, and a prompt while it loads, and
 // shows how the confirm and the prompt were answered.
 const dialogPage = `<p id="result"></p><script>
@@ -943,6 +1886,24 @@ func TestStagehandAcceptsDialogs(t *testing.T) {
 	assert.Equal(t, []dialog{
 		{Type: "alert", Message: "Welcome"},
 		{Type: "confirm", Message: "Continue?"},
+		{Type: "prompt", Message: "Name?"},
+	}, eng.TakeDialogs())
+}
+
+// A browser launched dismissing confirms answers a confirm with cancel and
+// still accepts the alert and the prompt.
+func TestStagehandDismissesConfirm(t *testing.T) {
+	t.Parallel()
+
+	eng := launchBrowser(t, launchOptions{Generate: (&shopModel{}).generate, DismissConfirm: true})
+	require.NoError(t, eng.Goto(t.Context(), "data:text/html,"+url.PathEscape(dialogPage), 30*time.Second))
+
+	text, err := eng.PageText(t.Context())
+	require.NoError(t, err)
+	assert.Contains(t, text, "cancelled/guest")
+	assert.Equal(t, []dialog{
+		{Type: "alert", Message: "Welcome"},
+		{Type: "confirm", Message: "Continue?", Dismissed: true},
 		{Type: "prompt", Message: "Name?"},
 	}, eng.TakeDialogs())
 }
@@ -994,6 +1955,22 @@ func TestStagehandBoundsUnresponsivePage(t *testing.T) {
 	assert.Less(t, time.Since(began), 10*time.Second)
 }
 
+// A wait for a selector on a page that stops answering ends near its own
+// timeout, not at the longer bound of a single page read.
+func TestStagehandSelectorWaitKeepsItsTimeout(t *testing.T) {
+	t.Parallel()
+
+	eng := launchShop(t, &shopModel{})
+	require.NoError(t, eng.Goto(t.Context(), "data:text/html,"+url.PathEscape("<p>busy</p>"), 30*time.Second))
+	_, err := eng.(*stagehandEngine).evaluate(t.Context(), "setTimeout(() => { for (;;) {} }, 0)")
+	require.NoError(t, err)
+
+	began := time.Now()
+	err = eng.WaitForSelector(t.Context(), "#missing", time.Second)
+	require.ErrorContains(t, err, `selector "#missing" did not appear within 1s`)
+	assert.Less(t, time.Since(began), 10*time.Second)
+}
+
 // A runtime close that fails while the browser is still running is
 // reported. The browser's start time is unknown here, so closing relies on
 // the runtime alone.
@@ -1004,6 +1981,28 @@ func TestCloseBrowserReportsRuntimeError(t *testing.T) {
 	closeErr := errors.New("close failed")
 	err := closeBrowser(t.Context(), browser.Process.Pid, 0, func(context.Context) error { return closeErr })
 	require.ErrorIs(t, err, closeErr)
+}
+
+// The exit status of a command that ended the browser, such as taskkill on
+// Windows, is dropped from a close error; whatever else the error reports is
+// kept.
+func TestWithoutExitStatus(t *testing.T) {
+	t.Parallel()
+
+	// The test binary exits with a status on a flag it does not know.
+	exitStatus := exec.Command(os.Args[0], "-test.run=^TestSleeperHelper$", "-test.unknown").Run()
+	require.ErrorAs(t, exitStatus, new(*exec.ExitError))
+	other := errors.New("remove profile: access is denied")
+
+	assert.NoError(t, withoutExitStatus(nil))
+	assert.NoError(t, withoutExitStatus(exitStatus))
+	assert.NoError(t, withoutExitStatus(fmt.Errorf("end browser: %w", exitStatus)))
+	assert.Equal(t, other, withoutExitStatus(other))
+
+	err := withoutExitStatus(errors.Join(exitStatus, other))
+	require.ErrorIs(t, err, other)
+	assert.False(t, errors.As(err, new(*exec.ExitError)), "the exit status is dropped: %v", err)
+	assert.Equal(t, other.Error(), err.Error())
 }
 
 // On Linux a browser that exits at launch is often one that cannot use its
@@ -1037,6 +2036,40 @@ func TestLaunchRefusesSilentSandboxOff(t *testing.T) {
 	})
 	require.ErrorContains(t, err, "because CI is set")
 	require.ErrorContains(t, err, "DAGU_BROWSER_SANDBOX=false")
+}
+
+// A browser another Dagu instance opened holds a launch back while
+// browser.max_open browsers are open, whatever data directory each instance
+// keeps, when both count in the same slots directory. An instance that names
+// none counts under its own browser data directory.
+func TestLaunchWaitsForBrowsersCountedInItsSlotsDir(t *testing.T) {
+	t.Parallel()
+	browserDir := t.TempDir()
+	shared := filepath.Join(t.TempDir(), "slots")
+	for name, tc := range map[string]struct{ slotsDir, counted string }{
+		"shared slots directory": {slotsDir: shared, counted: shared},
+		"own browser directory":  {slotsDir: "", counted: filepath.Join(browserDir, browserhost.OpenDirName)},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			other, err := browserhost.TakeSlot(t.Context(), tc.counted, 1, nil, nil)
+			require.NoError(t, err)
+			t.Cleanup(other.Release)
+
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			waited := false
+			_, err = stagehandLauncher{}.Launch(ctx, launchOptions{
+				NoSandbox:  true,
+				BrowserDir: browserDir,
+				MaxOpen:    1,
+				SlotsDir:   tc.slotsDir,
+				Waiting:    func() { waited = true; cancel() },
+			})
+			require.ErrorContains(t, err, "wait for another browser to close")
+			require.True(t, waited, "the launch waited for the other instance's browser")
+		})
+	}
 }
 
 // A browser that starts but whose runtime cannot start in it is ended by the
@@ -1245,8 +2278,9 @@ func TestStagehandLaunchesWhenTheProbeFails(t *testing.T) {
 	assert.Contains(t, warnings[0], "learn the user agent the browser sends with a window: start the browser")
 }
 
-// serveRefusals serves a page behind a bot check, answered as Cloudflare
-// answers, and a forbidden page without a body.
+// serveRefusals serves pages behind bot checks, answered as Cloudflare and
+// AWS WAF answer, pages that show a check in a frame, pages whose check
+// frames are not shown, and a forbidden page without a body.
 func serveRefusals(t *testing.T) string {
 	t.Helper()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1256,6 +2290,41 @@ func serveRefusals(t *testing.T) string {
 			w.Header().Set("Cf-Mitigated", "challenge")
 			w.WriteHeader(http.StatusForbidden)
 			_, _ = io.WriteString(w, "<title>Just a moment...</title><p>Checking your browser</p>")
+		case "/captcha":
+			w.Header().Set("Content-Type", "text/html")
+			w.Header().Set("X-Amzn-Waf-Action", "captcha")
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			_, _ = io.WriteString(w, "<title>Human verification</title><p>Solve the puzzle</p>")
+		case "/challenged":
+			w.Header().Set("Content-Type", "text/html")
+			w.Header().Set("X-Amzn-Waf-Action", "challenge")
+			w.WriteHeader(http.StatusAccepted)
+			_, _ = io.WriteString(w, "<title>Verifying</title><p>Checking your browser</p>")
+		case "/recaptcha":
+			w.Header().Set("Content-Type", "text/html")
+			_, _ = io.WriteString(w, `<title>Sign in</title><form><iframe title="reCAPTCHA" width="304" height="78"
+ src="https://www.google.com/recaptcha/api2/anchor?ar=1&k=site-key&co=aHR0cHM&hl=en&size=normal"></iframe></form>`)
+		case "/hcaptcha":
+			// A same-origin frame holds the check's frame.
+			w.Header().Set("Content-Type", "text/html")
+			_, _ = io.WriteString(w, `<title>Sign in</title><iframe src="/hcaptcha-form" width="400" height="200"></iframe>`)
+		case "/hcaptcha-form":
+			w.Header().Set("Content-Type", "text/html")
+			_, _ = io.WriteString(w, `<form><iframe width="303" height="78"
+ src="https://newassets.hcaptcha.com/captcha/v1/abc/static/hcaptcha.html#frame=checkbox&id=0&host=example.com&sitekey=key&size=normal"></iframe></form>`)
+		case "/turnstile":
+			w.Header().Set("Content-Type", "text/html")
+			_, _ = io.WriteString(w, `<title>Sign in</title><iframe width="300" height="65"
+ src="https://challenges.cloudflare.com/cdn-cgi/challenge-platform/h/b/turnstile/if/ov2/av0/rcv/abc/0x4AAA/auto/fbE/new/normal/auto/"></iframe>`)
+		case "/badge":
+			// An invisible reCAPTCHA shows a badge, not a check, until it must.
+			w.Header().Set("Content-Type", "text/html")
+			_, _ = io.WriteString(w, `<title>Sign in</title><p>Welcome</p><div style="position: fixed; bottom: 14px; right: -186px; width: 256px; height: 60px"><iframe width="256" height="60"
+ src="https://www.google.com/recaptcha/api2/anchor?ar=1&k=site-key&co=aHR0cHM&hl=en&size=invisible"></iframe></div>`)
+		case "/hidden":
+			w.Header().Set("Content-Type", "text/html")
+			_, _ = io.WriteString(w, `<title>Sign in</title><p>Welcome</p><div style="visibility: hidden"><iframe width="303" height="78"
+ src="https://newassets.hcaptcha.com/captcha/v1/abc/static/hcaptcha.html#frame=challenge&id=0"></iframe></div>`)
 		case "/forbidden":
 			w.WriteHeader(http.StatusForbidden)
 		default:
@@ -1267,19 +2336,27 @@ func serveRefusals(t *testing.T) string {
 	return server.URL
 }
 
-// A page a site refused tells how: a bot check, or a refusal the browser
-// shows its own error page for.
+// A page a site refused tells how: a bot check the site answered with or
+// the page shows in a frame, or a refusal the browser shows its own error
+// page for. A check frame that is not shown, as an invisible reCAPTCHA's
+// badge, is not a check.
 func TestStagehandTellsRefusedPages(t *testing.T) {
 	t.Parallel()
 
-	eng := launchBrowser(t, launchOptions{Generate: (&shopModel{}).generate})
-	// The check here never passes.
+	// The check frames' sites are not reached.
+	eng := launchBrowser(t, launchOptions{AllowedDomains: []string{"127.0.0.1"}, Generate: (&shopModel{}).generate})
+	// The checks here never pass.
 	eng.(*stagehandEngine).botCheckWait = time.Second
 	site := serveRefusals(t)
 	host := urlHost(site)
 	for path, want := range map[string]refusal{
-		"/checked":   {Host: host, Status: http.StatusForbidden, BotCheck: browserhost.BotCheckCloudflare},
-		"/forbidden": {Host: host, Status: http.StatusForbidden},
+		"/checked":    {Host: host, Status: http.StatusForbidden, BotCheck: browserhost.BotCheckCloudflare},
+		"/captcha":    {Host: host, Status: http.StatusMethodNotAllowed, BotCheck: browserhost.BotCheckAWSWAFCaptcha},
+		"/challenged": {Host: host, Status: http.StatusAccepted, BotCheck: browserhost.BotCheckAWSWAFChallenge},
+		"/recaptcha":  {Host: host, Status: http.StatusOK, BotCheck: browserhost.BotCheckRecaptcha},
+		"/hcaptcha":   {Host: host, Status: http.StatusOK, BotCheck: browserhost.BotCheckHCaptcha},
+		"/turnstile":  {Host: host, Status: http.StatusOK, BotCheck: browserhost.BotCheckTurnstile},
+		"/forbidden":  {Host: host, Status: http.StatusForbidden},
 	} {
 		// A browser that shows its own error page for the answer reports
 		// the navigation as failed.
@@ -1290,11 +2367,13 @@ func TestStagehandTellsRefusedPages(t *testing.T) {
 		require.True(t, ok, "%s: %+v", path, page)
 		assert.Equal(t, want, refused, path)
 	}
-	require.NoError(t, eng.Goto(t.Context(), site, time.Minute))
-	page, err := eng.PageOutcome(t.Context())
-	require.NoError(t, err)
-	_, refused := refusalOf(page)
-	assert.False(t, refused, "%+v", page)
+	for _, path := range []string{"/", "/badge", "/hidden"} {
+		require.NoError(t, eng.Goto(t.Context(), site+path, time.Minute))
+		page, err := eng.PageOutcome(t.Context())
+		require.NoError(t, err, path)
+		_, refused := refusalOf(page)
+		assert.False(t, refused, "%s: %+v", path, page)
+	}
 }
 
 // A wait that ends while it reads the page leaves the browser answering: a
@@ -1334,7 +2413,7 @@ func TestStagehandWaitEndingMidReadKeepsBrowser(t *testing.T) {
 			path:  "/changing",
 			limit: func(e *stagehandEngine, d time.Duration) { e.settleWait = d },
 			wait: func(e *stagehandEngine, ctx context.Context) {
-				e.settleDocument(ctx, time.Now().Add(e.settleWait))
+				e.settleDocument(ctx, time.Now().Add(e.settleWait), time.Time{})
 			},
 		},
 	} {
@@ -1466,7 +2545,7 @@ func TestStagehandDetachEndsAModelCallItWaitsOn(t *testing.T) {
 	}
 	eng := launchBrowser(t, launchOptions{Generate: hanging})
 	require.NoError(t, eng.Goto(t.Context(), "data:text/html,"+strings.ReplaceAll(shopPage, "#", "%23"), time.Minute))
-	_, err := eng.Act(t.Context(), "Click Add to cart", nil, 2*time.Second)
+	_, err := eng.Act(t.Context(), "Click Add to cart", nil, nil, 2*time.Second)
 	require.Error(t, err, "the act waits on a model that never answers")
 	require.NoError(t, eng.Detach(t.Context()), "the runtime closes once its model call ends")
 
@@ -1477,4 +2556,376 @@ func TestStagehandDetachEndsAModelCallItWaitsOn(t *testing.T) {
 	})
 	require.NoError(t, err)
 	require.NoError(t, reattached.Goto(t.Context(), "data:text/html,"+strings.ReplaceAll(shopPage, "#", "%23"), time.Minute))
+}
+
+// notesPage saves through a request when Submit is pressed.
+const notesPage = `<!doctype html><html><head><title>Notes</title></head><body>
+<p id="status">ready</p>
+<button onclick="fetch('/save', {method: 'POST', body: new URLSearchParams({note: 'hello'})}).then(() => { document.getElementById('status').textContent = 'saved'; }, () => { document.getElementById('status').textContent = 'not saved'; })">Submit</button>
+</body></html>`
+
+// A browser launched with a write gate has every write decided from its
+// first page on: an act's save is blocked and reported, and the act still
+// completes.
+func TestStagehandWriteGateDecidesFromTheFirstPage(t *testing.T) {
+	t.Parallel()
+	chrometest.Require(t)
+
+	var saves atomic.Int64
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			saves.Add(1)
+		}
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = io.WriteString(w, notesPage)
+	}))
+	t.Cleanup(server.Close)
+	launcher := stagehandLauncher{startGate: func(ctx context.Context, _ string, cfg writegate.Config) (*writegate.Handle, error) {
+		ready := make(chan writegate.Ready, 1)
+		failed := make(chan error, 1)
+		go func() {
+			failed <- writegate.Serve(context.WithoutCancel(ctx), cfg, func(r writegate.Ready) { ready <- r })
+		}()
+		select {
+		case r := <-ready:
+			// No process to end: the gate ends with its browser.
+			return &writegate.Handle{URL: fmt.Sprintf("http://127.0.0.1:%d/%s", r.Port, cfg.Token)}, nil
+		case err := <-failed:
+			return nil, err
+		}
+	}}
+	model := &shopModel{}
+	var eng engine
+	err := withStartupSlot(func() (err error) {
+		eng, err = launcher.Launch(t.Context(), launchOptions{
+			Executable: chrometest.Path(), Headless: true, UserDataDir: browserProfileDir(t), NoSandbox: true, BrowserDir: testBrowserDir(t),
+			Generate: model.generate, WriteGate: &writeGateOptions{Mode: writegate.ModeRehearse},
+		})
+		return err
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = eng.Close(context.WithoutCancel(t.Context())) })
+	require.NotNil(t, eng.Handle().WriteGate)
+
+	require.NoError(t, eng.Goto(t.Context(), server.URL, time.Minute))
+	outcome, err := eng.Act(t.Context(), "Click the Submit button", nil, nil, time.Minute)
+	require.NoError(t, err)
+	require.True(t, outcome.Success, outcome.Message)
+	text, err := eng.PageText(t.Context())
+	require.NoError(t, err)
+	assert.Contains(t, text, "not saved")
+	assert.Zero(t, saves.Load())
+
+	writes, err := eng.Writes(t.Context(), 0)
+	require.NoError(t, err)
+	require.Len(t, writes, 1)
+	assert.True(t, writes[0].Consequential())
+	assert.Equal(t, "POST "+server.URL+"/save", writes[0].String())
+	assert.Equal(t, []string{"note"}, writes[0].Fields)
+}
+
+// serveRowForm serves a page built of frames whose form, in a frame, is laid
+// out in a table: each control is named only by the label cell of its row,
+// as forms of older sites are, two fields of a date range share one, and
+// one field follows a button. Outside the table, a field and a field in
+// the shadow root of its host are named by nothing but their name
+// attributes.
+func serveRowForm(t *testing.T) string {
+	t.Helper()
+	pages := map[string]string{
+		"/":     `<frameset cols="30%,70%"><frame src="/menu"><frame name="main" src="/form"></frameset>`,
+		"/menu": `<p>Menu</p>`,
+		"/form": `<form><table border="1">
+<tr><th>工種又は業種</th><td><select name="KoujiSyubetu"><option></option><option>土木一式工事</option></select></td></tr>
+<tr><th>案件名</th><td><input type="text" name="AnkenName"></td></tr>
+<tr><td>添付あり</td><td><input type="checkbox" name="Tenpu"></td></tr>
+<tr><th>入札予定日範囲</th><td><input type="text" name="DateFrom"> ～ <input type="text" name="DateTo"></td></tr>
+<tr><th>文字列検索</th><td><input type="text" name="Mojiretu"> <select name="AndOr"><option>AND</option><option>OR</option></select></td></tr>
+<tr><th>担当課</th><td><button type="button">選択</button></td><td><input type="text" name="Tantoka"></td></tr>
+<tr><td><input type="text" name="FreeWord"></td></tr>
+</table><x-field id="host"><input type="text" name="Slotted"></x-field></form>
+<script>document.getElementById("host").attachShadow({mode: "open"}).innerHTML = '<input type="text" name="Inner"><slot></slot>'</script>`,
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = io.WriteString(w, pages[r.URL.Path])
+	}))
+	t.Cleanup(server.Close)
+	return server.URL
+}
+
+// A control a form names only by its table row, or by its name attribute,
+// in a frame, is outlined by that name and taken by an element operation by
+// its ID: a select picks its option, a field takes text, and a checkbox is
+// checked. Fields that share a row's label are told apart by their order,
+// and a field in a shadow root takes its own name attribute.
+func TestStagehandNamesControlsByTheirRow(t *testing.T) {
+	t.Parallel()
+
+	eng := launchBrowser(t, launchOptions{Generate: (&shopModel{}).generate})
+	require.NoError(t, eng.Goto(t.Context(), serveRowForm(t), time.Minute))
+	snap, err := eng.Snapshot(t.Context())
+	require.NoError(t, err)
+	outline, _, _ := renderOutline(snap, outlineOptions{})
+	idOf := func(line string) string {
+		t.Helper()
+		match := regexp.MustCompile(`\[(\d+-\d+)\] ` + regexp.QuoteMeta(line)).FindStringSubmatch(outline)
+		require.NotNil(t, match, "%s in\n%s", line, outline)
+		return match[1]
+	}
+
+	for _, op := range []elementOperation{
+		{kind: opSelect, element: idOf(`select "工種又は業種"`), text: "土木一式工事"},
+		{kind: opType, element: idOf(`textbox "案件名"`), text: "道路"},
+		{kind: opClick, element: idOf(`checkbox "添付あり"`)},
+		{kind: opType, element: idOf(`textbox "入札予定日範囲 2"`), text: "2026/04/30"},
+		{kind: opType, element: idOf(`textbox "FreeWord"`), text: "舗装"},
+	} {
+		_, action, err := elementAct(snap, op, nil)
+		require.NoError(t, err, op.element)
+		replayed, err := eng.Replay(t.Context(), action, nil, time.Minute)
+		require.NoError(t, err, op.element)
+		require.True(t, replayed, op.element)
+	}
+
+	snap, err = eng.Snapshot(t.Context())
+	require.NoError(t, err)
+	outline, _, _ = renderOutline(snap, outlineOptions{})
+	assert.Contains(t, outline, `select "工種又は業種" = 土木一式工事`)
+	assert.Contains(t, outline, `checkbox "添付あり" [checked]`)
+	assert.Contains(t, outline, `textbox "入札予定日範囲 1"`)
+	assert.Contains(t, outline, `textbox "文字列検索"`)
+	assert.Contains(t, outline, `select "文字列検索" = AND`)
+	assert.Contains(t, outline, `textbox "担当課"`)
+	assert.Contains(t, outline, `textbox "Inner"`)
+	assert.Contains(t, outline, `textbox "Slotted"`)
+	typed, err := eng.(*stagehandEngine).evaluate(t.Context(), `Object.fromEntries([...frames[1].document.querySelectorAll("input[type=text]")].map((input) => [input.name, input.value]))`)
+	require.NoError(t, err)
+	assert.JSONEq(t, `{"AnkenName":"道路","DateFrom":"","DateTo":"2026/04/30","Mojiretu":"","Tantoka":"","FreeWord":"舗装","Slotted":""}`, string(typed))
+}
+
+// A launch that lost its port to another process, whether the launch found
+// it in use or the browser could not bind it, tries another port. Other
+// failures end the launch at once.
+func TestOnFreePort(t *testing.T) {
+	t.Parallel()
+
+	inUse := fmt.Errorf("launch browser: %w", syscall.EADDRINUSE)
+	taken := errors.Join(errPortTaken, errors.New("launch browser: wait for Chrome debugging port"))
+	tests := []struct {
+		name         string
+		errs         []error
+		wantErr      bool
+		wantAttempts int
+	}{
+		{name: "port in use once", errs: []error{inUse, nil}, wantAttempts: 2},
+		{name: "port taken once", errs: []error{taken, nil}, wantAttempts: 2},
+		{name: "port taken every time", errs: []error{taken, inUse, taken}, wantErr: true, wantAttempts: portAttempts},
+		{name: "other failure", errs: []error{errors.New("executable not found")}, wantErr: true, wantAttempts: 1},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			attempts := 0
+			port, err := onFreePort(func(port int) (int, error) {
+				attempts++
+				return port, tt.errs[attempts-1]
+			})
+			assert.Equal(t, tt.wantAttempts, attempts)
+			if tt.wantErr {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			assert.NotZero(t, port)
+		})
+	}
+}
+
+// A launch that failed while another process holds its port lost the port,
+// so it is tried again.
+func TestMarkPortTaken(t *testing.T) {
+	t.Parallel()
+
+	held, err := net.Listen("tcp4", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = held.Close() })
+	port := held.Addr().(*net.TCPAddr).Port
+	failed := errors.New("launch browser: wait for Chrome debugging port: context deadline exceeded")
+
+	marked := markPortTaken(failed, port)
+	assert.ErrorIs(t, marked, errPortTaken)
+	assert.ErrorIs(t, marked, failed)
+
+	inUse := fmt.Errorf("launch browser: %w", syscall.EADDRINUSE)
+	assert.Same(t, inUse, markPortTaken(inUse, port), "already retried as in use")
+	assert.NoError(t, markPortTaken(nil, port))
+}
+
+// A browser another process starts on the launch's debugging port after the
+// launch checked it, as one another run starts at the same moment, answers
+// the launch in place of its own. That browser is left running, and the
+// launch starts its own on another port.
+func TestStagehandLaunchLeavesABrowserThatTookItsPort(t *testing.T) {
+	t.Parallel()
+	path := chrometest.Require(t)
+	if runtime.GOOS == "windows" {
+		t.Skip("the browser wrapper is a shell script")
+	}
+
+	// The wrapper's first start on the test's profile writes its debugging
+	// port, waits until the test has started another browser there, and only
+	// then starts its own. Starts that learn the user agent run unraced.
+	profile := browserProfileDir(t)
+	wrapper := filepath.Join(t.TempDir(), "chrome")
+	quote := func(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'" }
+	script := "#!/bin/sh\n" +
+		"main=\nport=\n" +
+		"for arg in \"$@\"; do case \"$arg\" in --user-data-dir=" + quote(profile) + ") main=1;; --remote-debugging-port=*) port=\"${arg#--remote-debugging-port=}\";; esac; done\n" +
+		"if [ -n \"$main\" ] && [ ! -e \"$0.raced\" ]; then\n" +
+		"  : > \"$0.raced\"\n" +
+		"  printf '%s\\n' \"$port\" > \"$0.port.tmp\"; mv \"$0.port.tmp\" \"$0.port\"\n" +
+		"  while [ ! -e \"$0.go\" ]; do sleep 0.1; done\n" +
+		"fi\n" +
+		"exec " + quote(path) + " \"$@\"\n"
+	require.NoError(t, os.WriteFile(wrapper, []byte(script), 0o700)) //nolint:gosec // test browser wrapper must be executable
+
+	type other struct {
+		cdpURL string
+		err    error
+	}
+	started := make(chan other, 1)
+	otherProfile := t.TempDir()
+	go func() {
+		// The wrapper waits for the go file even when the race cannot be set
+		// up, so the launch ends and the test reports why.
+		defer func() { _ = os.WriteFile(wrapper+".go", nil, 0o600) }()
+		cdpURL, err := startBrowserOnRacedPort(t.Context(), path, wrapper+".port", otherProfile)
+		started <- other{cdpURL: cdpURL, err: err}
+	}()
+
+	eng := launchBrowser(t, launchOptions{Executable: wrapper, UserDataDir: profile, Generate: (&shopModel{}).generate})
+	raced := <-started
+	require.NoError(t, raced.err)
+
+	cdpURL := eng.Handle().CDPURL
+	assert.NotEqual(t, raced.cdpURL, cdpURL)
+	owned, err := browserhost.UsesProfile(t.Context(), cdpURL, profile)
+	require.NoError(t, err)
+	assert.True(t, owned, "the launch drives its own browser")
+	_, err = browserhost.BrowserVersion(t.Context(), raced.cdpURL)
+	assert.NoError(t, err, "the browser that took the port still runs")
+}
+
+// racedBrowserStartLimit only guards against a browser that hangs. A loaded
+// CI host can take long to start one.
+const racedBrowserStartLimit = 2 * time.Minute
+
+// startBrowserOnRacedPort waits for portFile, starts a browser on profile at
+// the port it names, and returns that browser's CDP URL once it answers. The
+// wait for portFile lasts as long as ctx, as the launch can first wait for
+// other tests' browsers to start. The browser ends with ctx.
+func startBrowserOnRacedPort(ctx context.Context, path, portFile, profile string) (string, error) {
+	tick := time.NewTicker(50 * time.Millisecond)
+	defer tick.Stop()
+	var port string
+	for {
+		if data, err := os.ReadFile(portFile); err == nil { //nolint:gosec // test-owned file
+			port = strings.TrimSpace(string(data))
+			break
+		}
+		select {
+		case <-ctx.Done():
+			return "", fmt.Errorf("the launch never reported its port: %w", ctx.Err())
+		case <-tick.C:
+		}
+	}
+	cmd := exec.CommandContext(ctx, path, "--headless", "--no-sandbox", "--no-first-run", "--no-default-browser-check", //nolint:gosec // test Chrome
+		"--remote-allow-origins=*", "--password-store=basic", "--use-mock-keychain",
+		"--remote-debugging-port="+port, "--user-data-dir="+profile, "about:blank")
+	if err := cmd.Start(); err != nil {
+		return "", err
+	}
+	go func() { _ = cmd.Wait() }()
+	cdpURL := "http://127.0.0.1:" + port
+	limit := time.After(racedBrowserStartLimit)
+	for {
+		if _, err := browserhost.BrowserVersion(ctx, cdpURL); err == nil {
+			return cdpURL, nil
+		}
+		select {
+		case <-ctx.Done():
+			return "", ctx.Err()
+		case <-limit:
+			return "", errors.New("the browser on the raced port never answered")
+		case <-tick.C:
+		}
+	}
+}
+
+// An extract whose answer holds only empty values ends as found nothing,
+// blank rows are dropped, and nulls the runtime rejects fail in words that
+// name the fields and the page. The fake model answers without the bridge's
+// correction, so the nulls reach the runtime.
+func TestStagehandExtractBlankAnswers(t *testing.T) {
+	t.Parallel()
+	statements := map[string]any{"type": "object", "required": []any{"statements"}, "properties": map[string]any{
+		"statements": map[string]any{"type": "array", "items": map[string]any{
+			"type": "object", "required": []any{"speaker", "answer"},
+			"properties": map[string]any{"speaker": map[string]any{"type": "string"}, "answer": map[string]any{"type": "string"}},
+		}},
+	}}
+	tests := map[string]struct {
+		answer       string
+		values       map[string]any
+		foundNothing bool
+		err          string
+	}{
+		"nulls the runtime rejects are told in words": {
+			answer: `{"statements":[{"speaker":null,"answer":null}]}`,
+			err:    "the model's answer does not fit the extract schema: statements[0].answer is not a string; statements[0].speaker is not a string, on http://",
+		},
+		"an empty list": {
+			answer:       `{"statements":[]}`,
+			values:       map[string]any{"statements": []any{}},
+			foundNothing: true,
+		},
+		"empty strings": {
+			answer:       `{"statements":[{"speaker":"","answer":" "}]}`,
+			values:       map[string]any{"statements": []any{}},
+			foundNothing: true,
+		},
+		"blank items are dropped": {
+			answer: `{"statements":[{"speaker":"Ann","answer":"Yes"},{"speaker":"","answer":""}]}`,
+			values: map[string]any{"statements": []any{map[string]any{"speaker": "Ann", "answer": "Yes"}}},
+		},
+	}
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			answer := func(_ context.Context, req generateRequest) (generateResponse, error) {
+				if strings.Contains(string(req.Schema), "completed") {
+					return generateResponse{JSON: json.RawMessage(`{"completed":true,"progress":"done"}`)}, nil
+				}
+				return generateResponse{JSON: json.RawMessage(tt.answer)}, nil
+			}
+			eng := launchBrowser(t, launchOptions{Generate: answer})
+			require.NoError(t, eng.Goto(t.Context(), serveShop(t), time.Minute))
+			var warnings []string
+			op := &operator{eng: eng, bridge: &modelBridge{}, warn: func(_ int, message string) { warnings = append(warnings, message) }}
+			result, err := op.extract(t.Context(), 0, extractSpec{Instruction: "The statements", Schema: statements}, time.Minute)
+			if tt.err != "" {
+				require.ErrorContains(t, err, tt.err)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tt.values, result.Values)
+			assert.Equal(t, tt.foundNothing, result.FoundNothing)
+			if tt.foundNothing {
+				require.Len(t, warnings, 1)
+				assert.Contains(t, warnings[0], "extract found nothing on http://")
+			} else {
+				assert.Empty(t, warnings)
+			}
+		})
+	}
 }

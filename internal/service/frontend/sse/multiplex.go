@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/dagucloud/dagu/v2/internal/cmn/backoff"
+	"github.com/dagucloud/dagu/v2/internal/cmn/fileutil"
 	"github.com/dagucloud/dagu/v2/internal/cmn/logger"
 	"github.com/dagucloud/dagu/v2/internal/cmn/logger/tag"
 	"github.com/dagucloud/dagu/v2/internal/persis"
@@ -122,6 +123,8 @@ type Multiplexer struct {
 	cancel              context.CancelFunc
 	eventIDMu           sync.Mutex
 	nextEventID         uint64
+	// serviceWakes limits the wakes that the runs of service DAGs cause.
+	serviceWakes *wakeLimiter
 }
 
 // NewMultiplexer creates a multiplexed SSE manager.
@@ -164,6 +167,7 @@ func NewMultiplexer(cfg StreamConfig, metrics *Metrics) *Multiplexer {
 		metrics:             metrics,
 		ctx:                 ctx,
 		cancel:              cancel,
+		serviceWakes:        newWakeLimiter(serviceWakeWindow),
 	}
 }
 
@@ -238,8 +242,13 @@ func (m *Multiplexer) RegisterValidator(topicType TopicType, validator TopicVali
 	m.validators[topicType] = validator
 }
 
-// WakeTopic requests an immediate refetch for an active exact topic.
+// WakeTopic requests an immediate refetch for an active exact topic. A DAG
+// or DAG history topic matches its file with or without a YAML extension.
 func (m *Multiplexer) WakeTopic(topicType TopicType, identifier string) {
+	if topicType == TopicTypeDAG || topicType == TopicTypeDAGHistory {
+		m.wakeDAGFileTopics(topicType, identifier)
+		return
+	}
 	parsed, err := ParseTopic(string(topicType) + ":" + identifier)
 	if err != nil {
 		return
@@ -268,6 +277,36 @@ func (m *Multiplexer) WakeTopicType(topicType TopicType) {
 	}
 }
 
+// wakeDAGFileTopics requests an immediate refetch for the active topics of the
+// given type that name the DAG file. A run event names the file without its
+// YAML extension, as ir.DAG.FileName returns it; a client or an API write can
+// name it with or without one.
+func (m *Multiplexer) wakeDAGFileTopics(topicType TopicType, fileName string) {
+	if fileName == "" {
+		return
+	}
+	name := fileutil.TrimYAMLFileExtension(fileName)
+	m.mu.RLock()
+	var topics []*multiplexTopic
+	for _, topic := range m.topics {
+		if topic != nil && topic.topicType == topicType &&
+			fileutil.TrimYAMLFileExtension(topicDAGFile(topic.identifier)) == name {
+			topics = append(topics, topic)
+		}
+	}
+	m.mu.RUnlock()
+	for _, topic := range topics {
+		topic.requestPoll(nil)
+	}
+}
+
+// topicDAGFile returns the DAG file a DAG or DAG history topic names,
+// without the query of a history topic.
+func topicDAGFile(identifier string) string {
+	fileName, _, _ := strings.Cut(identifier, "?")
+	return fileName
+}
+
 func (m *Multiplexer) wakeTopicKey(key string) {
 	m.mu.RLock()
 	topic := m.topics[key]
@@ -285,6 +324,7 @@ func (m *Multiplexer) wakeTopicKey(key string) {
 // Shutdown stops all multiplexed sessions and topic watchers.
 func (m *Multiplexer) Shutdown() {
 	m.cancel()
+	m.serviceWakes.stop()
 
 	m.mu.Lock()
 	defer m.mu.Unlock()

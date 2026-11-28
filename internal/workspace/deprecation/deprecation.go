@@ -1,8 +1,8 @@
 // Copyright (C) 2026 Yota Hamada
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// Package deprecation finds the workspace settings in use that stop applying
-// when workspaces are removed in v3.0.
+// Package deprecation finds the workspace settings in use that v3.0 moves
+// into projects.
 package deprecation
 
 import (
@@ -18,6 +18,7 @@ import (
 	"slices"
 
 	"github.com/dagucloud/dagu/v2/internal/auth"
+	"github.com/dagucloud/dagu/v2/internal/cmn/fileutil"
 	"github.com/dagucloud/dagu/v2/internal/incident"
 	"github.com/dagucloud/dagu/v2/internal/notification"
 	"github.com/dagucloud/dagu/v2/internal/pagination"
@@ -28,7 +29,7 @@ import (
 )
 
 // Warning is the message logged with the settings Find returns.
-const Warning = "Workspaces are removed in v3.0, and these workspace settings will stop applying"
+const Warning = "Workspaces become projects in v3.0, and a migration command moves these settings, so no action is needed now"
 
 // Kind is a kind of workspace setting.
 type Kind string
@@ -315,7 +316,8 @@ func wikiDirectories(ctx context.Context, lister DAGLister, wikiDir string) ([]I
 		if !ok {
 			continue
 		}
-		dir := filepath.Join(wikiDir, name, dag.Name)
+		dir := filepath.Join(wikiDir, fileutil.ExistingName(wikiDir, fileutil.EscapeName(name), name))
+		dir = filepath.Join(dir, fileutil.ExistingName(dir, fileutil.EscapeName(dag.Name), dag.Name))
 		if info, err := os.Stat(dir); err == nil && info.IsDir() {
 			items = append(items, Item{Kind: KindWikiDirectory, Name: name + "/" + dag.Name, Path: dir})
 		}

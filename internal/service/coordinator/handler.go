@@ -11,8 +11,8 @@ import (
 	"log/slog"
 	"maps"
 	"os"
-	"path/filepath"
 	"reflect"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -24,14 +24,18 @@ import (
 	"github.com/dagucloud/dagu/v2/internal/cmn/logger"
 	"github.com/dagucloud/dagu/v2/internal/cmn/logger/tag"
 	"github.com/dagucloud/dagu/v2/internal/cmn/stringutil"
+	"github.com/dagucloud/dagu/v2/internal/connection"
+	"github.com/dagucloud/dagu/v2/internal/connection/broker"
 	"github.com/dagucloud/dagu/v2/internal/dagrun"
 	"github.com/dagucloud/dagu/v2/internal/dispatch"
 	"github.com/dagucloud/dagu/v2/internal/eventstore"
+	"github.com/dagucloud/dagu/v2/internal/inventory"
 	"github.com/dagucloud/dagu/v2/internal/ir"
 	"github.com/dagucloud/dagu/v2/internal/persis"
 	profilepkg "github.com/dagucloud/dagu/v2/internal/profile"
 	"github.com/dagucloud/dagu/v2/internal/proto/convert"
 	"github.com/dagucloud/dagu/v2/internal/queue"
+	"github.com/dagucloud/dagu/v2/internal/runctx"
 	"github.com/dagucloud/dagu/v2/internal/runtime"
 	runtimeexec "github.com/dagucloud/dagu/v2/internal/runtime/executor"
 	"github.com/dagucloud/dagu/v2/internal/runtime/workspacebundle"
@@ -49,6 +53,8 @@ type workerInfo struct {
 	taskChan    chan *coordinatorv1.Task
 	labels      map[string]string
 	connectedAt time.Time
+
+	connectionTokens bool
 }
 
 type heartbeatInfo struct {
@@ -56,6 +62,10 @@ type heartbeatInfo struct {
 	labels          map[string]string
 	stats           *coordinatorv1.WorkerStats
 	lastHeartbeatAt time.Time
+	version         string
+
+	connectionTokens bool
+	connection       peerConnection
 }
 
 // defaultStaleHeartbeatThreshold is the default duration after which a worker's heartbeat is considered stale.
@@ -92,8 +102,11 @@ const (
 )
 
 var (
+	errDispatchConflict             = errors.New("dispatch conflicts with the attempt it names")
+	errDispatchSuperseded           = errors.New("dispatch names an attempt that is no longer the latest of its run")
 	errNoAvailableWorkers           = errors.New("no available workers")
 	errNoMatchingWorkers            = errors.New("no workers match the required selector")
+	errNoConnectionWorkers          = fmt.Errorf("%w: the DAG declares connections, which no matching worker supports; upgrade the matching workers", errNoMatchingWorkers)
 	errRunHeartbeatRepairSkipped    = errors.New("run heartbeat repair skipped")
 	errManualActionCheckpointChange = errors.New("completed manual action checkpoint changed")
 )
@@ -101,7 +114,19 @@ var (
 type preparedDispatchAttempt struct {
 	attempt      dagrun.Attempt
 	newlyCreated bool
+	// admitted is set when an earlier dispatch of the attempt reached the
+	// queue or a worker, so this one has nothing to add.
+	admitted bool
 }
+
+// handoffFailedPrefix starts the error of an attempt whose dispatch the
+// coordinator rolled back before any worker took it. A repeat of that
+// dispatch admits the attempt again.
+const handoffFailedPrefix = "failed to hand off distributed task to a worker"
+
+// dispatchAttemptIDPattern bounds a caller-assigned attempt ID to characters
+// safe in a file name on every platform.
+var dispatchAttemptIDPattern = regexp.MustCompile(`^[-a-zA-Z0-9_]{1,64}$`)
 
 type runClaim struct {
 	attemptID  string
@@ -177,7 +202,19 @@ type Handler struct {
 	dagRepository             *persis.DAGRepository              // DAG definitions for the GetDAG RPC
 	secretStore               secretpkg.Store                    // Secret registry for workers
 	profileStore              profilepkg.Store                   // Runtime profiles for workers
+	connectionStore           connection.Store                   // Connections that runs on workers declare
+	connectionTokens          broker.Source                      // Access tokens of those connections
+	projectsEnabled           bool                               // Resolve secrets and profiles without workspace layers
+	nodeInventory             inventory.Store                    // Inventory nodes for runs on workers
+	trustedHostKeys           runctx.TrustedHostKeys             // Host keys trusted for inventory nodes
 	agentSessionCleanupQueue  *agentsession.CleanupQueue         // Deferred provider cleanup owned by workers
+	workerNodes               *workerNodeRecorder                // Records workers that set an ID as nodes
+	h2cCallers                *H2CCallers                        // Hosts that called over h2c; nil lists none
+	joinReadiness             JoinReadinessConfig                // Settings reported by GetJoinReadiness
+	hostProbe                 hostProbe                          // Where this process runs, for GetJoinReadiness
+	peerCA                    *PeerCA                            // Signs worker certificates; nil without built-in TLS
+	workerInvites             persis.WorkerInviteStore           // Invites that admit enrollments
+	workerCertificates        persis.WorkerCertificateStore      // Records of issued worker certificates
 
 	// Open attempts cache for status persistence
 	attemptsMu   sync.RWMutex
@@ -185,6 +222,10 @@ type Handler struct {
 
 	// Serializes status writes and repairs for each DAG run.
 	runLocks runLockSet
+
+	// Serializes the admission of dispatches for each DAG run, so a repeat
+	// sees what an earlier call stored.
+	admissionLocks runLockSet
 
 	// Stale heartbeat threshold - configurable
 	staleHeartbeatThreshold time.Duration
@@ -255,8 +296,49 @@ type HandlerConfig struct {
 	// Optional - when nil, ResolveRuntimeProfile returns FailedPrecondition.
 	ProfileStore profilepkg.Store
 
+	// ConnectionStore and ConnectionTokens answer the connection tokens of
+	// runs on workers. Optional - when either is nil,
+	// ResolveConnectionToken returns Unavailable.
+	ConnectionStore  connection.Store
+	ConnectionTokens broker.Source
+
+	// ProjectsEnabled resolves secrets and runtime profiles in the
+	// project alone: the workspace a request names adds no layer.
+	ProjectsEnabled bool
+
+	// NodeInventory finds the project's inventory nodes for runs on workers.
+	// Optional - when nil, ResolveNodes and node secret refs return
+	// FailedPrecondition.
+	NodeInventory inventory.Store
+
+	// TrustedHostKeys finds the host keys trusted for inventory nodes.
+	// Optional - when nil, ResolveNodes answers no trusted keys.
+	TrustedHostKeys runctx.TrustedHostKeys
+
 	// AgentSessionCleanupQueue stores provider cleanup claimed by owning workers.
 	AgentSessionCleanupQueue *agentsession.CleanupQueue
+
+	// WorkerNodeStore records the workers that are nodes (RFC 012).
+	// Optional - when nil, no worker node is recorded.
+	WorkerNodeStore inventory.WorkerNodeStore
+
+	// JoinReadiness holds the settings that GetJoinReadiness reports.
+	JoinReadiness JoinReadinessConfig
+
+	// H2CCallers is what GetH2CCallers lists. Optional - when nil, it lists
+	// none.
+	H2CCallers *H2CCallers
+
+	// PeerCA signs the certificates Enroll issues. Without it, the invite
+	// calls and Enroll fail with FailedPrecondition, and WorkerInviteStore
+	// and WorkerCertificateStore are unused.
+	PeerCA *PeerCA
+
+	// WorkerInviteStore keeps the invites that admit enrollments.
+	WorkerInviteStore persis.WorkerInviteStore
+
+	// WorkerCertificateStore records the certificates Enroll issues.
+	WorkerCertificateStore persis.WorkerCertificateStore
 
 	// StaleHeartbeatThreshold is the duration after which a worker's heartbeat
 	// is considered stale. Defaults to 30 seconds if not set.
@@ -323,7 +405,19 @@ func NewHandler(cfg HandlerConfig) *Handler {
 		dagRepository:             cfg.DAGRepository,
 		secretStore:               cfg.SecretStore,
 		profileStore:              cfg.ProfileStore,
+		connectionStore:           cfg.ConnectionStore,
+		connectionTokens:          cfg.ConnectionTokens,
+		projectsEnabled:           cfg.ProjectsEnabled,
+		nodeInventory:             cfg.NodeInventory,
+		trustedHostKeys:           cfg.TrustedHostKeys,
 		agentSessionCleanupQueue:  cfg.AgentSessionCleanupQueue,
+		workerNodes:               newWorkerNodeRecorder(cfg.WorkerNodeStore),
+		h2cCallers:                cfg.H2CCallers,
+		joinReadiness:             cfg.JoinReadiness,
+		hostProbe:                 systemHostProbe(),
+		peerCA:                    cfg.PeerCA,
+		workerInvites:             cfg.WorkerInviteStore,
+		workerCertificates:        cfg.WorkerCertificateStore,
 		staleHeartbeatThreshold:   cfg.StaleHeartbeatThreshold,
 		staleLeaseThreshold:       cfg.StaleLeaseThreshold,
 		workerWaitTimeout:         cfg.WorkerWaitTimeout,
@@ -438,6 +532,8 @@ func (h *Handler) Poll(ctx context.Context, req *coordinatorv1.PollRequest) (*co
 			taskChan:    taskChan,
 			labels:      req.Labels,
 			connectedAt: time.Now(),
+
+			connectionTokens: req.ConnectionTokens,
 		}
 		h.mu.Unlock()
 
@@ -470,6 +566,8 @@ func (h *Handler) Poll(ctx context.Context, req *coordinatorv1.PollRequest) (*co
 			Labels:       req.Labels,
 			Owner:        h.owner,
 			ClaimTimeout: h.staleLeaseThreshold,
+
+			ConnectionTokens: req.ConnectionTokens,
 		})
 		if err != nil {
 			return nil, status.Error(codes.Internal, "failed to claim task: "+err.Error())
@@ -512,6 +610,9 @@ func (h *Handler) Dispatch(ctx context.Context, req *coordinatorv1.DispatchReque
 	if req.Task.Definition == "" {
 		return nil, status.Error(codes.InvalidArgument, "task.Definition is required for distributed execution")
 	}
+	if req.Task.AttemptId != "" && !dispatchAttemptIDPattern.MatchString(req.Task.AttemptId) {
+		return nil, status.Error(codes.InvalidArgument, "invalid task.AttemptId")
+	}
 	if err := h.ensureWorkspaceBundle(ctx, req.Task); err != nil {
 		return nil, err
 	}
@@ -526,7 +627,11 @@ func (h *Handler) Dispatch(ctx context.Context, req *coordinatorv1.DispatchReque
 		if admissionToken != "" {
 			return nil, status.Error(codes.FailedPrecondition, "admission reservation requires dispatch task storage")
 		}
-		if err := h.ensureWaitingWorkerAvailability(ctx, req.Task.WorkerSelector, req.Task.TargetWorkerId); err != nil {
+		// Without the shared queue a handoff leaves no record to recognize a
+		// repeat by, so each call prepares an attempt of its own.
+		req.Task.AttemptId = ""
+		req.Task.NeedsConnectionTokens = declaresConnections(ctx, req.Task)
+		if err := h.ensureWaitingWorkerAvailability(ctx, req.Task.WorkerSelector, req.Task.TargetWorkerId, req.Task.NeedsConnectionTokens); err != nil {
 			return nil, status.Error(dispatchErrorCode(err), err.Error())
 		}
 		if err := h.prepareDispatchTaskWorkspace(ctx, req.Task); err != nil {
@@ -557,14 +662,39 @@ func (h *Handler) Dispatch(ctx context.Context, req *coordinatorv1.DispatchReque
 		return nil, status.Error(codes.FailedPrecondition, "dispatch admission store is not configured")
 	}
 
+	admission := h.admissionLocks.lock(req.Task.DagRunId)
+	defer h.admissionLocks.unlock(req.Task.DagRunId, admission)
+
 	healthyWorkers, err := h.listHealthyWorkers(ctx)
 	if err != nil {
 		return nil, status.Error(codes.Internal, "failed to list workers: "+err.Error())
 	}
-	shortfall := workerShortfall(healthyWorkers, req.Task)
+	declares := sync.OnceValue(func() bool { return declaresConnections(ctx, req.Task) })
+	shortfall := workerShortfall(healthyWorkers, req.Task, declares)
+	// A repeat of an admitted dispatch needs no worker now, so a shortfall
+	// does not refuse it.
+	if shortfall != nil && (req.Task.BoundNode != "" || !h.holdsDispatch(req.Task)) {
+		admitted, err := h.admittedRepeat(ctx, req.Task)
+		if err != nil {
+			return nil, status.Error(prepareAttemptErrorCode(err), "failed to prepare attempt: "+err.Error())
+		}
+		if admitted {
+			return &coordinatorv1.DispatchResponse{}, nil
+		}
+	}
+	// A run bound to a worker node fails at once while its worker is offline,
+	// or too old for the run's connections, rather than waiting for it
+	// (RFC 013 §Matching).
+	if shortfall != nil && req.Task.BoundNode != "" {
+		if errors.Is(shortfall, errNoConnectionWorkers) {
+			return nil, status.Errorf(codes.FailedPrecondition, "worker node %q: %v", req.Task.BoundNode, shortfall)
+		}
+		return nil, status.Errorf(codes.FailedPrecondition, "worker node %q is offline", req.Task.BoundNode)
+	}
 	if shortfall != nil && !h.holdsDispatch(req.Task) {
 		return nil, status.Error(dispatchErrorCode(shortfall), shortfall.Error())
 	}
+	req.Task.NeedsConnectionTokens = declares()
 	if err := h.prepareDispatchTaskWorkspace(ctx, req.Task); err != nil {
 		h.releaseAdmissionToken(ctx, admissionToken)
 		return nil, err
@@ -574,6 +704,13 @@ func (h *Handler) Dispatch(ctx context.Context, req *coordinatorv1.DispatchReque
 	if err != nil {
 		h.releaseAdmissionToken(ctx, admissionToken)
 		return nil, status.Error(prepareAttemptErrorCode(err), "failed to prepare attempt: "+err.Error())
+	}
+	if prepared != nil && prepared.admitted {
+		logger.Info(ctx, "Dispatch repeats an admitted attempt",
+			tag.RunID(req.Task.DagRunId),
+			tag.AttemptKey(req.Task.AttemptKey),
+		)
+		return &coordinatorv1.DispatchResponse{}, nil
 	}
 	dispatchTask, err := convert.ProtoToDispatchTask(req.Task)
 	if err != nil {
@@ -762,7 +899,7 @@ func (h *Handler) releaseAdmissionToken(ctx context.Context, token string) {
 
 func (h *Handler) finalizeAdmissionForStatus(ctx context.Context, status *ir.DAGRunStatus, attemptID string) {
 	if h.dispatchAdmissionStore == nil || status == nil ||
-		(status.Status != ir.Waiting && !isTerminalRunStatus(status.Status)) {
+		(status.Status != ir.Waiting && !status.Status.IsTerminal()) {
 		return
 	}
 	attemptKey := dispatch.AttemptKeyForStatus(status, attemptID)
@@ -892,17 +1029,28 @@ func (h *Handler) createAttemptForTask(ctx context.Context, task *coordinatorv1.
 			task.QueueName = existingStatus.ProcGroup
 		}
 	}
+	if findErr == nil && task.AttemptId != "" && existingAttempt.ID() == task.AttemptId {
+		task.AttemptKey = generateRootAttemptKey(task)
+		return h.repeatedDispatchAttempt(ctx, task, existingAttempt, existingStatus, dag)
+	}
 	if existingStatus != nil && existingStatus.Status == ir.Queued {
 		task.AttemptId = existingAttempt.ID()
 		task.AttemptKey = generateRootAttemptKey(task)
+		// The scheduler's queue dispatch binds its admission in the shared
+		// store, so only another caller pays for the shared-record check.
+		admitted, err := h.dispatchOutstanding(ctx, task.AttemptKey, queueDispatchStatus == nil)
+		if err != nil {
+			return nil, err
+		}
+		if admitted {
+			return &preparedDispatchAttempt{attempt: existingAttempt, admitted: true}, nil
+		}
 
 		if err := existingAttempt.Open(ctx); err != nil {
 			return nil, fmt.Errorf("failed to open existing attempt: %w", err)
 		}
 
-		h.attemptsMu.Lock()
-		h.openAttempts[task.DagRunId] = existingAttempt
-		h.attemptsMu.Unlock()
+		h.cacheOpenAttempt(ctx, task.DagRunId, existingAttempt)
 
 		logger.Info(ctx, "Reusing existing queued attempt for dispatched task",
 			tag.RunID(task.DagRunId),
@@ -915,9 +1063,25 @@ func (h *Handler) createAttemptForTask(ctx context.Context, task *coordinatorv1.
 
 	// Create new attempt (either first attempt or retry)
 	isRetry := task.Operation == coordinatorv1.Operation_OPERATION_RETRY || findErr == nil
-	opts := persis.DAGRunCreateAttemptOptions{Retry: isRetry}
+	opts := persis.DAGRunCreateAttemptOptions{Retry: isRetry, AttemptID: task.AttemptId, UniqueAttemptID: true}
 
 	attempt, err := h.dagRunRepository.CreateAttempt(ctx, dag, time.Now(), task.DagRunId, opts)
+	if errors.Is(err, dagrun.ErrAttemptIDExists) {
+		// Another coordinator may have admitted the same dispatch meanwhile.
+		latest, findErr := h.dagRunRepository.FindAttempt(ctx, ref)
+		if findErr != nil {
+			return nil, fmt.Errorf("failed to find existing attempt: %w", findErr)
+		}
+		if latest.ID() != task.AttemptId {
+			return nil, fmt.Errorf("%w: attempt %s", errDispatchSuperseded, task.AttemptId)
+		}
+		latestStatus, readErr := latest.ReadStatus(ctx)
+		if readErr != nil {
+			return nil, fmt.Errorf("failed to read existing attempt: %w", readErr)
+		}
+		task.AttemptKey = generateRootAttemptKey(task)
+		return h.repeatedDispatchAttempt(ctx, task, latest, latestStatus, dag)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("failed to create attempt: %w", err)
 	}
@@ -934,9 +1098,7 @@ func (h *Handler) createAttemptForTask(ctx context.Context, task *coordinatorv1.
 		return nil, errors.Join(fmt.Errorf("failed to write initial status: %w", writeErr), closeErr)
 	}
 
-	h.attemptsMu.Lock()
-	h.openAttempts[task.DagRunId] = attempt
-	h.attemptsMu.Unlock()
+	h.cacheOpenAttempt(ctx, task.DagRunId, attempt)
 
 	logger.Info(ctx, "Created DAGRun attempt for dispatched task",
 		tag.RunID(task.DagRunId),
@@ -946,6 +1108,26 @@ func (h *Handler) createAttemptForTask(ctx context.Context, task *coordinatorv1.
 	)
 
 	return &preparedDispatchAttempt{attempt: attempt, newlyCreated: true}, nil
+}
+
+// cacheOpenAttempt keeps attempt open for the run's status writes and closes
+// the handle it replaces, so an attempt a newer one replaced, or another
+// handle to the same attempt, does not stay open.
+func (h *Handler) cacheOpenAttempt(ctx context.Context, dagRunID string, attempt dagrun.Attempt) {
+	h.attemptsMu.Lock()
+	previous, ok := h.openAttempts[dagRunID]
+	h.openAttempts[dagRunID] = attempt
+	h.attemptsMu.Unlock()
+	if !ok || previous == attempt {
+		return
+	}
+	if err := previous.Close(context.WithoutCancel(ctx)); err != nil {
+		logger.Warn(ctx, "Failed to close a replaced cached attempt",
+			tag.RunID(dagRunID),
+			tag.AttemptID(previous.ID()),
+			tag.Error(err),
+		)
+	}
 }
 
 // generateRootAttemptKey creates an AttemptKey for root-level tasks (self-referential hierarchy).
@@ -995,6 +1177,10 @@ func (h *Handler) createSubAttemptForTask(ctx context.Context, task *coordinator
 		loadOpts = append(loadOpts, spec.WithBaseConfigContent([]byte(task.BaseConfig)))
 	}
 	dag, err := spec.LoadYAML(ctx, []byte(task.Definition), loadOpts...)
+	// The child of a command step with nodes runs that step alone.
+	if err == nil && task.NodeStep != "" {
+		dag, err = dag.NodeStepChild(task.NodeStep)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("failed to parse DAG definition: %w", err)
 	}
@@ -1007,8 +1193,13 @@ func (h *Handler) createSubAttemptForTask(ctx context.Context, task *coordinator
 	task.Labels = strings.Join(labels, ",")
 
 	attempt, err := h.dagRunRepository.CreateAttempt(ctx, dag, time.Now(), task.DagRunId, persis.DAGRunCreateAttemptOptions{
-		RootDAGRun: rootRef,
+		RootDAGRun:      rootRef,
+		AttemptID:       task.AttemptId,
+		UniqueAttemptID: true,
 	})
+	if errors.Is(err, dagrun.ErrAttemptIDExists) {
+		return h.repeatedSubDispatchAttempt(ctx, task, rootRef, dag)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("failed to create sub-attempt: %w", err)
 	}
@@ -1028,9 +1219,7 @@ func (h *Handler) createSubAttemptForTask(ctx context.Context, task *coordinator
 		return nil, errors.Join(fmt.Errorf("failed to write initial status: %w", writeErr), closeErr)
 	}
 
-	h.attemptsMu.Lock()
-	h.openAttempts[task.DagRunId] = attempt
-	h.attemptsMu.Unlock()
+	h.cacheOpenAttempt(ctx, task.DagRunId, attempt)
 
 	logger.Info(ctx, "Created sub-DAG attempt for distributed execution",
 		tag.RunID(task.DagRunId),
@@ -1042,24 +1231,347 @@ func (h *Handler) createSubAttemptForTask(ctx context.Context, task *coordinator
 	return &preparedDispatchAttempt{attempt: attempt, newlyCreated: true}, nil
 }
 
+// repeatedDispatchAttempt resolves a dispatch that names an attempt an
+// earlier call created: a retry after the reply to that call was lost. The
+// repeat is admitted when the earlier call reached the queue or a worker,
+// refused when its definition differs or the earlier call was rolled back,
+// and otherwise finishes the admission the earlier call left undone.
+func (h *Handler) repeatedDispatchAttempt(
+	ctx context.Context,
+	task *coordinatorv1.Task,
+	attempt dagrun.Attempt,
+	runStatus *ir.DAGRunStatus,
+	dag *ir.DAG,
+) (*preparedDispatchAttempt, error) {
+	admitted, runStatus, err := h.repeatAdmitted(ctx, task, attempt, runStatus, dag)
+	if err != nil {
+		return nil, err
+	}
+	if admitted {
+		return &preparedDispatchAttempt{attempt: attempt, admitted: true}, nil
+	}
+	if rolledBack(runStatus) {
+		reset, err := h.resetRolledBackAttempt(ctx, task, attempt, runStatus.Name)
+		if err != nil {
+			return nil, err
+		}
+		if !reset {
+			// The attempt moved on after the decision, so another admission took it.
+			return &preparedDispatchAttempt{attempt: attempt, admitted: true}, nil
+		}
+	}
+
+	h.attemptsMu.RLock()
+	cached, ok := h.openAttempts[task.DagRunId]
+	h.attemptsMu.RUnlock()
+	if ok && cached.ID() == attempt.ID() {
+		attempt = cached
+	} else {
+		if err := attempt.Open(ctx); err != nil {
+			return nil, fmt.Errorf("failed to open attempt %s: %w", task.AttemptId, err)
+		}
+		h.cacheOpenAttempt(ctx, task.DagRunId, attempt)
+	}
+	logger.Info(ctx, "Finishing the admission of a repeated dispatch",
+		tag.RunID(task.DagRunId),
+		tag.AttemptKey(task.AttemptKey),
+	)
+	return &preparedDispatchAttempt{attempt: attempt, newlyCreated: true}, nil
+}
+
+// repeatedSubDispatchAttempt resolves a sub-DAG dispatch whose attempt ID an
+// attempt of the child run already holds.
+func (h *Handler) repeatedSubDispatchAttempt(
+	ctx context.Context,
+	task *coordinatorv1.Task,
+	rootRef ir.DAGRunRef,
+	dag *ir.DAG,
+) (*preparedDispatchAttempt, error) {
+	existing, err := h.dagRunRepository.FindSubAttempt(ctx, rootRef, task.DagRunId)
+	if err != nil {
+		return nil, fmt.Errorf("failed to find existing sub-attempt: %w", err)
+	}
+	if existing.ID() != task.AttemptId {
+		return nil, fmt.Errorf("%w: attempt %s", errDispatchSuperseded, task.AttemptId)
+	}
+	existingStatus, err := existing.ReadStatus(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read existing sub-attempt: %w", err)
+	}
+	task.AttemptKey = ir.GenerateAttemptKey(
+		task.RootDagRunName, task.RootDagRunId,
+		task.Target, task.DagRunId, task.AttemptId,
+	)
+	return h.repeatedDispatchAttempt(ctx, task, existing, existingStatus, dag)
+}
+
+// rolledBack reports whether the coordinator failed the attempt when it
+// could not hand its dispatch to the queue.
+func rolledBack(runStatus *ir.DAGRunStatus) bool {
+	return runStatus.Status == ir.Failed && strings.HasPrefix(runStatus.Error, handoffFailedPrefix)
+}
+
+// errRollbackMoved stops a reset of an attempt that is no longer rolled back.
+var errRollbackMoved = errors.New("attempt is no longer rolled back")
+
+// resetRolledBackAttempt returns a rolled-back attempt to NotStarted, so its
+// dispatch can be admitted again. It reports false, changing nothing, when
+// the attempt is no longer rolled back, and fails as superseded when it is
+// no longer the run's latest.
+func (h *Handler) resetRolledBackAttempt(ctx context.Context, task *coordinatorv1.Task, attempt dagrun.Attempt, dagName string) (bool, error) {
+	var root ir.DAGRunRef
+	if task.ParentDagRunId != "" {
+		root = ir.DAGRunRef{Name: task.RootDagRunName, ID: task.RootDagRunId}
+	}
+	latest, swapped, err := h.dagRunRepository.CompareAndSwapLatestAttemptStatus(
+		ctx,
+		ir.DAGRunRef{Name: dagName, ID: task.DagRunId},
+		attempt.ID(),
+		ir.Failed,
+		func(runStatus *ir.DAGRunStatus) error {
+			if !rolledBack(runStatus) {
+				return errRollbackMoved
+			}
+			runStatus.Status = ir.NotStarted
+			runStatus.Error = ""
+			runStatus.FinishedAt = ""
+			return nil
+		},
+		persis.DAGRunCompareAndSwapOptions{RootDAGRun: root},
+	)
+	if errors.Is(err, errRollbackMoved) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("failed to reset attempt %s: %w", attempt.ID(), err)
+	}
+	if !swapped && latest != nil && latest.AttemptID != attempt.ID() {
+		return false, fmt.Errorf("%w: attempt %s", errDispatchSuperseded, task.AttemptId)
+	}
+	return swapped, nil
+}
+
+// repeatAdmitted reports whether the earlier dispatch of the attempt that
+// task repeats reached the queue or a worker, and returns the status it
+// decided on. It fails when the repeat's definition differs.
+func (h *Handler) repeatAdmitted(
+	ctx context.Context,
+	task *coordinatorv1.Task,
+	attempt dagrun.Attempt,
+	runStatus *ir.DAGRunStatus,
+	dag *ir.DAG,
+) (bool, *ir.DAGRunStatus, error) {
+	stored, err := attempt.ReadDAG(ctx)
+	if err != nil {
+		return false, nil, fmt.Errorf("failed to read the DAG of attempt %s: %w", task.AttemptId, err)
+	}
+	if stored == nil || !bytes.Equal(stored.YamlData, dag.YamlData) {
+		return false, nil, fmt.Errorf("%w: attempt %s holds a different definition", errDispatchConflict, task.AttemptId)
+	}
+	if runStatus == nil {
+		return false, nil, fmt.Errorf("attempt %s has no status", task.AttemptId)
+	}
+	if awaitsAdmission(runStatus) {
+		outstanding, err := h.dispatchOutstanding(ctx, task.AttemptKey, true)
+		if err != nil || outstanding {
+			return outstanding, runStatus, err
+		}
+		// Another coordinator writes the run's status, or a newer attempt,
+		// before it drops the task, so a read after the lookup shows a run
+		// that moved on.
+		latest, err := h.latestAttempt(ctx, task, dag.Name)
+		if err != nil {
+			return false, nil, err
+		}
+		if latest.ID() != attempt.ID() {
+			return false, nil, fmt.Errorf("%w: attempt %s", errDispatchSuperseded, task.AttemptId)
+		}
+		if runStatus, err = latest.ReadStatusUncached(ctx); err != nil {
+			return false, nil, fmt.Errorf("failed to read attempt %s: %w", task.AttemptId, err)
+		}
+	}
+	return !awaitsAdmission(runStatus), runStatus, nil
+}
+
+// latestAttempt returns the newest attempt of the run that task dispatches.
+func (h *Handler) latestAttempt(ctx context.Context, task *coordinatorv1.Task, dagName string) (dagrun.Attempt, error) {
+	var attempt dagrun.Attempt
+	var err error
+	if task.ParentDagRunId != "" {
+		rootRef := ir.DAGRunRef{Name: task.RootDagRunName, ID: task.RootDagRunId}
+		attempt, err = h.dagRunRepository.FindSubAttempt(ctx, rootRef, task.DagRunId)
+	} else {
+		attempt, err = h.dagRunRepository.FindAttempt(ctx, ir.DAGRunRef{Name: dagName, ID: task.DagRunId})
+	}
+	if err != nil {
+		return nil, fmt.Errorf("failed to find existing attempt: %w", err)
+	}
+	return attempt, nil
+}
+
+// awaitsAdmission reports whether no worker has taken the attempt and the
+// coordinator has not failed it for any reason but a rolled-back handoff.
+func awaitsAdmission(runStatus *ir.DAGRunStatus) bool {
+	return runStatus.Status == ir.NotStarted || runStatus.Status == ir.Queued || rolledBack(runStatus)
+}
+
+// admittedRepeat reports whether task repeats a dispatch that was admitted,
+// without preparing an attempt when it does not.
+func (h *Handler) admittedRepeat(ctx context.Context, task *coordinatorv1.Task) (bool, error) {
+	queued, err := queueDispatchStatusForTask(task)
+	if err != nil {
+		return false, err
+	}
+	if task.AttemptId == "" && queued == nil {
+		return false, nil
+	}
+	if queued != nil && task.ParentDagRunId == "" {
+		// The scheduler re-dispatches a queued run on every scan while no
+		// worker can take it. Its admission is bound in the shared store, so
+		// the cached index rules a repeat out before the run is looked up.
+		attemptKey := ir.GenerateAttemptKey(task.Target, task.DagRunId, task.Target, task.DagRunId, queued.AttemptID)
+		outstanding, err := h.dispatchOutstanding(ctx, attemptKey, false)
+		if err != nil || !outstanding {
+			return false, err
+		}
+	}
+	held := h.runLocks.lock(task.DagRunId)
+	defer h.runLocks.unlock(task.DagRunId, held)
+
+	loadOpts := []spec.LoadOption{spec.WithName(task.Target)}
+	if task.BaseConfig != "" {
+		loadOpts = append(loadOpts, spec.WithBaseConfigContent([]byte(task.BaseConfig)))
+	}
+	dag, err := spec.LoadYAML(ctx, []byte(task.Definition), loadOpts...)
+	if err != nil {
+		return false, fmt.Errorf("failed to parse DAG definition: %w", err)
+	}
+	probe := &coordinatorv1.Task{
+		AttemptId:        task.AttemptId,
+		DagRunId:         task.DagRunId,
+		RootDagRunName:   task.RootDagRunName,
+		RootDagRunId:     task.RootDagRunId,
+		ParentDagRunName: task.ParentDagRunName,
+		ParentDagRunId:   task.ParentDagRunId,
+	}
+	var attempt dagrun.Attempt
+	switch {
+	case task.ParentDagRunId != "":
+		if task.NodeStep != "" {
+			if dag, err = dag.NodeStepChild(task.NodeStep); err != nil {
+				return false, fmt.Errorf("failed to parse DAG definition: %w", err)
+			}
+		}
+		rootRef := ir.DAGRunRef{Name: task.RootDagRunName, ID: task.RootDagRunId}
+		attempt, err = h.dagRunRepository.FindSubAttempt(ctx, rootRef, task.DagRunId)
+		probe.AttemptKey = ir.GenerateAttemptKey(rootRef.Name, rootRef.ID, task.Target, task.DagRunId, task.AttemptId)
+	case task.RootDagRunId == "" || task.RootDagRunId == task.DagRunId:
+		// A queue dispatch runs the queued attempt, not the ID the client named.
+		if queued != nil {
+			probe.AttemptId = queued.AttemptID
+		}
+		attempt, err = h.dagRunRepository.FindAttempt(ctx, ir.DAGRunRef{Name: dag.Name, ID: task.DagRunId})
+		probe.AttemptKey = ir.GenerateAttemptKey(task.Target, task.DagRunId, task.Target, task.DagRunId, probe.AttemptId)
+	default:
+		return false, nil
+	}
+	if errors.Is(err, dagrun.ErrDAGRunIDNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("failed to find existing attempt: %w", err)
+	}
+	if probe.AttemptId == "" || attempt.ID() != probe.AttemptId {
+		return false, nil
+	}
+	runStatus, err := attempt.ReadStatus(ctx)
+	if err != nil {
+		return false, fmt.Errorf("failed to read existing attempt: %w", err)
+	}
+	if queued != nil && task.ParentDagRunId == "" {
+		// The queued attempt keeps the definition it was queued with, and its
+		// task was found outstanding above.
+		return runStatus != nil && runStatus.Status == ir.Queued, nil
+	}
+	admitted, _, err := h.repeatAdmitted(ctx, probe, attempt, runStatus, dag)
+	return admitted, err
+}
+
+// dispatchOutstanding reports whether the attempt's task waits in the queue,
+// is claimed, or runs under a lease. A fresh check also sees tasks that
+// other coordinators queued since this one last read the shared records.
+func (h *Handler) dispatchOutstanding(ctx context.Context, attemptKey string, fresh bool) (bool, error) {
+	if h.dispatchTaskStore == nil {
+		return false, nil
+	}
+	var outstanding bool
+	var err error
+	if fresh {
+		outstanding, err = h.dispatchTaskStore.HasOutstandingAttemptUncached(ctx, attemptKey)
+	} else {
+		outstanding, err = h.dispatchTaskStore.HasOutstandingAttempt(ctx, attemptKey, 0)
+	}
+	if err != nil || outstanding || h.dagRunLeaseStore == nil {
+		return outstanding, err
+	}
+	if _, err := h.dagRunLeaseStore.Get(ctx, attemptKey); err != nil {
+		if errors.Is(err, dispatch.ErrDAGRunLeaseNotFound) {
+			return false, nil
+		}
+		return false, err
+	}
+	return true, nil
+}
+
 // writeInitialStatus writes an initial NotStarted status to the attempt.
 // This ensures the status file is not empty when read before the worker reports its first status.
 func (h *Handler) writeInitialStatus(ctx context.Context, attempt dagrun.Attempt, task *coordinatorv1.Task, dagName string, root ir.DAGRunRef, labels []string) error {
+	nodeList, err := retriedNodeList(task)
+	if err != nil {
+		return err
+	}
 	initialStatus := ir.DAGRunStatus{
-		Name:         dagName,
-		DAGRunID:     task.DagRunId,
-		AttemptID:    attempt.ID(),
-		AttemptKey:   task.AttemptKey,
-		Status:       ir.NotStarted,
-		StartedAt:    time.Now().UTC().Format(time.RFC3339),
-		Root:         root,
-		Labels:       labels,
-		TriggerActor: task.TriggerActor,
-		ScheduleTime: task.ScheduleTime,
-		DefinitionID: task.DefinitionId,
-		ProfileName:  task.ProfileName,
+		Name:             dagName,
+		DAGRunID:         task.DagRunId,
+		AttemptID:        attempt.ID(),
+		AttemptKey:       task.AttemptKey,
+		Status:           ir.NotStarted,
+		StartedAt:        stringutil.FormatTime(time.Now().UTC()),
+		Root:             root,
+		Labels:           labels,
+		TriggerActor:     task.TriggerActor,
+		TriggerType:      ir.ParseTriggerType(task.TriggerType),
+		ScheduleTime:     task.ScheduleTime,
+		IntervalStart:    task.IntervalStart,
+		NextScheduledAt:  task.NextScheduledAt,
+		ScheduleTimezone: task.ScheduleTimezone,
+		DefinitionID:     task.DefinitionId,
+		ProfileName:      task.ProfileName,
+		TargetNodes:      task.TargetNodes,
+		NodeList:         nodeList,
+		// Only a run bound to a worker node names its node in the task.
+		BoundWorker: task.BoundNode,
+		// Every step's model usage is recorded from the start.
+		ModelUsageRecorded: true,
 	}
 	return attempt.Write(ctx, initialStatus)
+}
+
+// retriedNodeList returns the record of the node list that a retry of a
+// narrowed run continues, so an attempt lost before its agent writes a
+// status keeps it.
+func retriedNodeList(task *coordinatorv1.Task) (*ir.NodeListRecord, error) {
+	if len(task.TargetNodes) == 0 || task.Operation != coordinatorv1.Operation_OPERATION_RETRY || task.PreviousStatus == nil {
+		return nil, nil
+	}
+	previous, err := convert.ProtoToDAGRunStatus(task.PreviousStatus)
+	if err != nil {
+		return nil, fmt.Errorf("decode previous task status: %w", err)
+	}
+	if previous == nil {
+		return nil, nil
+	}
+	return previous.NodeList, nil
 }
 
 // applyTaskWorkerSelector records the selector the task was dispatched with in
@@ -1122,36 +1634,45 @@ func (h *Handler) prepareAttemptForDispatch(ctx context.Context, task *coordinat
 	return nil, nil
 }
 
-func (h *Handler) ensureWaitingWorkerAvailability(ctx context.Context, selector map[string]string, targetWorkerID string) error {
+func (h *Handler) ensureWaitingWorkerAvailability(ctx context.Context, selector map[string]string, targetWorkerID string, needsConnectionTokens bool) error {
 	h.mu.Lock()
 	for _, worker := range h.waitingPollers {
 		if targetWorkerID != "" && worker.workerID != targetWorkerID {
 			continue
 		}
-		if !matchesSelector(worker.labels, selector) {
+		if !ir.MatchWorkerSelector(worker.labels, selector) {
+			continue
+		}
+		if needsConnectionTokens && !worker.connectionTokens {
 			continue
 		}
 		h.mu.Unlock()
 		return nil
 	}
 	h.mu.Unlock()
-	return h.waitingWorkerUnavailable(ctx, selector, targetWorkerID)
+	return h.waitingWorkerUnavailable(ctx, selector, targetWorkerID, needsConnectionTokens)
 }
 
 // Waiting pollers describe immediate capacity, not worker presence. Consult
 // fresh heartbeats before diagnosing a selector or target mismatch.
-func (h *Handler) waitingWorkerUnavailable(ctx context.Context, selector map[string]string, targetWorkerID string) error {
-	if len(selector) == 0 && targetWorkerID == "" {
+func (h *Handler) waitingWorkerUnavailable(ctx context.Context, selector map[string]string, targetWorkerID string, needsConnectionTokens bool) error {
+	if len(selector) == 0 && targetWorkerID == "" && !needsConnectionTokens {
 		return errNoAvailableWorkers
 	}
 	healthyWorkers, err := h.listHealthyWorkers(ctx)
 	if err != nil {
 		return fmt.Errorf("failed to list workers: %w", err)
 	}
-	if anyWorkerMatches(healthyWorkers, selector, targetWorkerID) {
-		return errNoAvailableWorkers
+	if !anyWorkerMatches(healthyWorkers, selector, targetWorkerID, false) {
+		if len(selector) == 0 && targetWorkerID == "" {
+			return errNoAvailableWorkers
+		}
+		return errNoMatchingWorkers
 	}
-	return errNoMatchingWorkers
+	if !anyWorkerMatches(healthyWorkers, selector, targetWorkerID, needsConnectionTokens) {
+		return errNoConnectionWorkers
+	}
+	return errNoAvailableWorkers
 }
 
 func (h *Handler) dispatchToWaitingPoller(ctx context.Context, task *coordinatorv1.Task) error {
@@ -1162,7 +1683,10 @@ func (h *Handler) dispatchToWaitingPoller(ctx context.Context, task *coordinator
 		if task.TargetWorkerId != "" && worker.workerID != task.TargetWorkerId {
 			continue
 		}
-		if !matchesSelector(worker.labels, task.WorkerSelector) {
+		if !ir.MatchWorkerSelector(worker.labels, task.WorkerSelector) {
+			continue
+		}
+		if task.NeedsConnectionTokens && !worker.connectionTokens {
 			continue
 		}
 		matched = true
@@ -1179,7 +1703,7 @@ func (h *Handler) dispatchToWaitingPoller(ctx context.Context, task *coordinator
 	if matched {
 		return errNoAvailableWorkers
 	}
-	return h.waitingWorkerUnavailable(ctx, task.WorkerSelector, task.TargetWorkerId)
+	return h.waitingWorkerUnavailable(ctx, task.WorkerSelector, task.TargetWorkerId, task.NeedsConnectionTokens)
 }
 
 func dispatchErrorCode(err error) codes.Code {
@@ -1200,6 +1724,9 @@ func prepareAttemptErrorCode(err error) codes.Code {
 	if _, ok := errors.AsType[*queue.StaleQueueDispatchError](err); ok {
 		return codes.FailedPrecondition
 	}
+	if errors.Is(err, errDispatchConflict) || errors.Is(err, errDispatchSuperseded) {
+		return codes.FailedPrecondition
+	}
 	return codes.Internal
 }
 
@@ -1217,7 +1744,7 @@ func (h *Handler) markPreparedAttemptDispatchFailed(ctx context.Context, task *c
 	}
 
 	storeCtx := context.WithoutCancel(ctx)
-	runStatus, err := prepared.attempt.ReadStatus(storeCtx)
+	runStatus, err := prepared.attempt.ReadStatusUncached(storeCtx)
 	if err != nil {
 		logger.Warn(ctx, "Failed to read prepared attempt after dispatch handoff failure",
 			tag.RunID(task.DagRunId),
@@ -1231,10 +1758,22 @@ func (h *Handler) markPreparedAttemptDispatchFailed(ctx context.Context, task *c
 	if runStatus.Status != ir.NotStarted && runStatus.Status != ir.Queued {
 		return
 	}
+	// A repeat on another coordinator may have queued the same attempt
+	// meanwhile; failing it then would fail a run that is admitted.
+	outstanding, err := h.dispatchOutstanding(storeCtx, task.AttemptKey, true)
+	if err != nil {
+		logger.Warn(ctx, "Failed to check for another admission before failing the attempt",
+			tag.RunID(task.DagRunId),
+			tag.Error(err),
+		)
+	}
+	if outstanding {
+		return
+	}
 
 	runStatus.Status = ir.Failed
 	runStatus.FinishedAt = stringutil.FormatTime(time.Now())
-	runStatus.Error = fmt.Sprintf("failed to hand off distributed task to a worker: %v", dispatchErr)
+	runStatus.Error = fmt.Sprintf("%s: %v", handoffFailedPrefix, dispatchErr)
 	if err := prepared.attempt.Write(storeCtx, *runStatus); err != nil {
 		logger.Warn(ctx, "Failed to mark prepared attempt as failed after dispatch handoff failure",
 			tag.RunID(task.DagRunId),
@@ -1252,13 +1791,19 @@ func (h *Handler) markPreparedAttemptDispatchFailed(ctx context.Context, task *c
 
 // workerShortfall reports why no healthy worker can take the task now:
 // errNoAvailableWorkers when there is none at all, errNoMatchingWorkers when
-// none carries the task's selector or target, nil when one does.
-func workerShortfall(healthyWorkers []dispatch.WorkerHeartbeatRecord, task *coordinatorv1.Task) error {
+// none carries the task's selector or target, errNoConnectionWorkers when
+// none of those asks for connection tokens and declares reports that the
+// task needs them, nil when one can take it. declares is called only in the
+// last case, so a dispatch that the other two refuse loads no definition.
+func workerShortfall(healthyWorkers []dispatch.WorkerHeartbeatRecord, task *coordinatorv1.Task, declares func() bool) error {
 	if len(healthyWorkers) == 0 {
 		return errNoAvailableWorkers
 	}
-	if !anyWorkerMatches(healthyWorkers, task.WorkerSelector, task.TargetWorkerId) {
+	if !anyWorkerMatches(healthyWorkers, task.WorkerSelector, task.TargetWorkerId, false) {
 		return errNoMatchingWorkers
+	}
+	if !anyWorkerMatches(healthyWorkers, task.WorkerSelector, task.TargetWorkerId, true) && declares() {
+		return errNoConnectionWorkers
 	}
 	return nil
 }
@@ -1286,7 +1831,7 @@ func (h *Handler) markPreparedAttemptHeld(ctx context.Context, task *coordinator
 	held := h.runLocks.lock(dagRunID)
 	defer h.runLocks.unlock(dagRunID, held)
 
-	runStatus, err := prepared.attempt.ReadStatus(ctx)
+	runStatus, err := prepared.attempt.ReadStatusUncached(ctx)
 	if err != nil {
 		return fmt.Errorf("read prepared attempt: %w", err)
 	}
@@ -1302,9 +1847,14 @@ func (h *Handler) markPreparedAttemptHeld(ctx context.Context, task *coordinator
 	default:
 		return nil
 	}
-	conditions := ir.NoMatchingWorkerConditions(now)
-	if errors.Is(shortfall, errNoAvailableWorkers) {
+	var conditions []ir.DAGRunCondition
+	switch {
+	case errors.Is(shortfall, errNoConnectionWorkers):
+		conditions = ir.NoConnectionWorkerConditions(now)
+	case errors.Is(shortfall, errNoAvailableWorkers):
 		conditions = ir.NoAvailableWorkerConditions(now)
+	default:
+		conditions = ir.NoMatchingWorkerConditions(now)
 	}
 	runStatus.Conditions = ir.MergeDAGRunConditions(runStatus.Conditions, conditions...)
 	if err := prepared.attempt.Write(ctx, *runStatus); err != nil {
@@ -1360,15 +1910,17 @@ func (h *Handler) failHeldDispatch(ctx context.Context, task *dispatch.DispatchT
 		return
 	case runStatus != nil && runStatus.Status == ir.Queued && runStatus.WorkerID == "" &&
 		(task.AttemptID == "" || runStatus.AttemptID == task.AttemptID):
-		runStatus.Status = ir.Failed
-		runStatus.FinishedAt = stringutil.FormatTime(now)
-		runStatus.Error = heldDispatchFailure(task, h.workerWaitTimeout)
-		if writeErr := h.writeHeldAttemptStatus(storeCtx, task.DAGRunID, attempt, *runStatus); writeErr != nil {
+		// runStatus may be the cached status other readers share.
+		failed := *runStatus
+		failed.Status = ir.Failed
+		failed.FinishedAt = stringutil.FormatTime(now)
+		failed.Error = heldDispatchFailure(task, h.workerWaitTimeout)
+		if writeErr := h.writeHeldAttemptStatus(storeCtx, task.DAGRunID, attempt, failed); writeErr != nil {
 			logger.Warn(ctx, "Failed to fail the run of a held dispatch past its wait",
 				tag.RunID(task.DAGRunID), tag.Error(writeErr))
 			return
 		}
-		h.finalizeAdmissionForStatus(storeCtx, runStatus, attempt.ID())
+		h.finalizeAdmissionForStatus(storeCtx, &failed, attempt.ID())
 		logger.Warn(ctx, "No worker took a held dispatch within its wait; the run failed",
 			tag.RunID(task.DAGRunID),
 			tag.AttemptKey(task.AttemptKey),
@@ -1380,6 +1932,69 @@ func (h *Handler) failHeldDispatch(ctx context.Context, task *dispatch.DispatchT
 		logger.Warn(ctx, "Failed to drop a held dispatch past its wait",
 			tag.RunID(task.DAGRunID), tag.AttemptKey(task.AttemptKey), tag.Error(err))
 	}
+}
+
+// dropOrphanedDispatches removes the pending tasks that have waited a lease
+// period for runs that no longer await them, such as a run dequeued before any
+// worker claimed it. A task whose run still waits keeps its place however long
+// the matching workers stay busy.
+func (h *Handler) dropOrphanedDispatches(ctx context.Context, now time.Time) {
+	if h.dispatchTaskStore == nil || h.dagRunRepository == nil {
+		return
+	}
+	tasks, err := h.dispatchTaskStore.ListStalePending(ctx, now.Add(-h.staleLeaseThreshold))
+	if err != nil {
+		logger.Warn(ctx, "Failed to list long-pending dispatches", tag.Error(err))
+		return
+	}
+	storeCtx := context.WithoutCancel(ctx)
+	for _, task := range tasks {
+		if !h.dispatchOrphaned(storeCtx, task) {
+			continue
+		}
+		if err := h.dispatchTaskStore.DeletePending(storeCtx, task.AttemptKey); err != nil {
+			logger.Warn(ctx, "Failed to drop a pending dispatch whose run moved on",
+				tag.RunID(task.DAGRunID), tag.AttemptKey(task.AttemptKey), tag.Error(err))
+			continue
+		}
+		logger.Info(ctx, "Dropped a pending dispatch whose run moved on",
+			tag.RunID(task.DAGRunID), tag.AttemptKey(task.AttemptKey))
+	}
+}
+
+// dispatchOrphaned reports whether the run of a pending task is gone or no
+// longer waits for the attempt the task starts. A run that cannot be read
+// keeps its task, so the next pass checks it again.
+func (h *Handler) dispatchOrphaned(ctx context.Context, task *dispatch.DispatchTask) bool {
+	rootRef := ir.DAGRunRef{Name: task.RootDAGRunName, ID: task.RootDAGRunID}
+	_, runStatus, err := h.resolveLatestAttempt(ctx, task.Target, task.DAGRunID, rootRef)
+	switch {
+	case errors.Is(err, dagrun.ErrDAGRunIDNotFound), errors.Is(err, dagrun.ErrNoStatusData):
+		return true
+	case err != nil:
+		logger.Warn(ctx, "Failed to read the run of a long-pending dispatch",
+			tag.RunID(task.DAGRunID), tag.Error(err))
+		return false
+	}
+	if task.AttemptID != "" && runStatus.AttemptID != task.AttemptID {
+		return true
+	}
+	return runStatus.Status != ir.Queued && runStatus.Status != ir.NotStarted
+}
+
+// claimedAttemptMovedOn reports whether the run of a claimed task has a newer
+// attempt or has finished the claimed one. A run that cannot be read does not
+// count as moved on.
+func (h *Handler) claimedAttemptMovedOn(ctx context.Context, task *coordinatorv1.Task) bool {
+	rootRef := ir.DAGRunRef{Name: task.RootDagRunName, ID: task.RootDagRunId}
+	attempt, runStatus, err := h.resolveLatestAttempt(ctx, task.Target, task.DagRunId, rootRef)
+	if err != nil || runStatus == nil {
+		return false
+	}
+	if task.AttemptId != "" && attempt.ID() != task.AttemptId {
+		return true
+	}
+	return runStatus.Status.IsTerminal()
 }
 
 // writeHeldAttemptStatus writes through the attempt handle kept open since the
@@ -1407,13 +2022,19 @@ func (h *Handler) writeHeldAttemptStatus(ctx context.Context, dagRunID string, a
 
 // heldDispatchFailure is the run error for a held dispatch no worker took.
 func heldDispatchFailure(task *dispatch.DispatchTask, wait time.Duration) string {
-	if len(task.WorkerSelector) > 0 {
-		return fmt.Sprintf("no worker matched the selector %s within %s", ir.FormatWorkerSelector(task.WorkerSelector), wait)
+	var reason string
+	switch {
+	case len(task.WorkerSelector) > 0:
+		reason = fmt.Sprintf("no worker matched the selector %s within %s", ir.FormatWorkerSelector(task.WorkerSelector), wait)
+	case task.TargetWorkerID != "":
+		reason = fmt.Sprintf("worker %s did not register within %s", task.TargetWorkerID, wait)
+	default:
+		reason = fmt.Sprintf("no worker became available within %s", wait)
 	}
-	if task.TargetWorkerID != "" {
-		return fmt.Sprintf("worker %s did not register within %s", task.TargetWorkerID, wait)
+	if task.NeedsConnectionTokens {
+		reason += "; the DAG declares connections, so the matching workers must support them: upgrade older ones"
 	}
-	return fmt.Sprintf("no worker became available within %s", wait)
+	return reason
 }
 
 func (h *Handler) releasePreparedDispatchAttempt(ctx context.Context, dagRunID string, attempt dagrun.Attempt) {
@@ -1450,6 +2071,9 @@ func (h *Handler) GetWorkers(_ context.Context, _ *coordinatorv1.GetWorkersReque
 				Labels:          hb.labels,
 				LastHeartbeatAt: hb.lastHeartbeatAt.Unix(),
 				HealthStatus:    calculateHealthStatus(now.Sub(hb.lastHeartbeatAt)),
+				Version:         hb.version,
+				Connection:      convert.WorkerConnectionToProto(hb.connection.kind),
+				PlaintextReason: hb.connection.plaintextReason,
 			}
 			if hb.stats != nil {
 				workerInfo.TotalPollers = hb.stats.TotalPollers
@@ -1475,6 +2099,9 @@ func (h *Handler) GetWorkers(_ context.Context, _ *coordinatorv1.GetWorkersReque
 			Labels:          hb.Labels,
 			LastHeartbeatAt: hb.LastHeartbeatTime().Unix(),
 			HealthStatus:    calculateHealthStatus(now.Sub(hb.LastHeartbeatTime())),
+			Version:         hb.Version,
+			Connection:      convert.WorkerConnectionToProto(hb.Connection),
+			PlaintextReason: hb.PlaintextReason,
 		}
 
 		if hb.Stats != nil {
@@ -1487,6 +2114,15 @@ func (h *Handler) GetWorkers(_ context.Context, _ *coordinatorv1.GetWorkersReque
 	}
 
 	return &coordinatorv1.GetWorkersResponse{Workers: workers}, nil
+}
+
+// GetH2CCallers lists the hosts, other than workers, that called the
+// coordinator over h2c in the last 10 minutes.
+func (h *Handler) GetH2CCallers(_ context.Context, _ *coordinatorv1.GetH2CCallersRequest) (*coordinatorv1.GetH2CCallersResponse, error) {
+	if h.h2cCallers == nil {
+		return &coordinatorv1.GetH2CCallersResponse{}, nil
+	}
+	return &coordinatorv1.GetH2CCallersResponse{Callers: h.h2cCallers.list()}, nil
 }
 
 // calculateHealthStatus determines worker health based on time since last heartbeat.
@@ -1512,12 +2148,17 @@ func (h *Handler) Heartbeat(ctx context.Context, req *coordinatorv1.HeartbeatReq
 		return nil, status.Error(codes.InvalidArgument, "worker_id is required")
 	}
 	receivedAt := time.Now().UTC()
+	connection := callerConnection(ctx, h.peerCA)
 	h.mu.Lock()
 	h.heartbeats[req.WorkerId] = &heartbeatInfo{
 		workerID:        req.WorkerId,
 		labels:          req.Labels,
 		stats:           req.Stats,
 		lastHeartbeatAt: receivedAt,
+		version:         req.Version,
+
+		connectionTokens: req.ConnectionTokens,
+		connection:       connection,
 	}
 	h.mu.Unlock()
 
@@ -1527,10 +2168,18 @@ func (h *Handler) Heartbeat(ctx context.Context, req *coordinatorv1.HeartbeatReq
 			Labels:          req.Labels,
 			Stats:           convert.ProtoToWorkerStats(req.Stats),
 			LastHeartbeatAt: receivedAt.UnixMilli(),
+			Host:            req.Host,
+			Machine:         convert.ProtoToMachineSample(req.Machine),
+			Version:         req.Version,
+
+			ConnectionTokens: req.ConnectionTokens,
+			Connection:       connection.kind,
+			PlaintextReason:  connection.plaintextReason,
 		}); err != nil {
 			return nil, status.Error(codes.Internal, "failed to persist worker heartbeat: "+err.Error())
 		}
 	}
+	h.workerNodes.observe(ctx, req.WorkerId, req.Host, req.Labels, receivedAt)
 	if h.dagRunLeaseStore == nil {
 		h.refreshLeasesFromHeartbeat(ctx, req.WorkerId, req.Stats, receivedAt)
 	}
@@ -1599,6 +2248,14 @@ func (h *Handler) AckTaskClaim(ctx context.Context, req *coordinatorv1.AckTaskCl
 	}
 	if req.AttemptKey != "" && req.AttemptKey != task.AttemptKey {
 		return &coordinatorv1.AckTaskClaimResponse{Accepted: false, Error: "claim belongs to a different attempt"}, nil
+	}
+	// A duplicate task of an attempt that finished or was replaced must not
+	// start it again under that attempt's lease.
+	if h.claimedAttemptMovedOn(ctx, task) {
+		if err := h.dispatchTaskStore.DeleteClaim(ctx, req.ClaimToken); err != nil {
+			return nil, status.Error(codes.Internal, "failed to drop task claim: "+err.Error())
+		}
+		return &coordinatorv1.AckTaskClaimResponse{Accepted: false, Error: "attempt already finished or superseded"}, nil
 	}
 	if err := h.attemptOwnership().recordTaskClaim(ctx, task, workerID); err != nil {
 		if errors.Is(err, dispatch.ErrDAGRunLeaseConflict) {
@@ -1705,14 +2362,13 @@ func (h *Handler) RunHeartbeat(ctx context.Context, req *coordinatorv1.RunHeartb
 			}
 			return nil, err
 		}
-		if err := h.refreshRunLease(ctx, task.AttemptKey, observedAt); err != nil {
+		if err := h.refreshRunLeaseAndRepair(ctx, req.WorkerId, task, observedAt); err != nil {
 			if errors.Is(err, dispatch.ErrDAGRunLeaseNotFound) || errors.Is(err, persis.ErrCorrupt) {
 				cancelledRuns = appendCancelledRunIfMissing(cancelledRuns, task.AttemptKey)
 				continue
 			}
 			return nil, status.Error(codes.Internal, "failed to refresh run lease: "+err.Error())
 		}
-		h.repairStaleLeaseFailureFromRunHeartbeat(ctx, req.WorkerId, task, observedAt)
 	}
 
 	cancelledRuns = appendCancelledRuns(cancelledRuns, h.getCancelledRunsForWorker(ctx, &coordinatorv1.WorkerStats{
@@ -1721,15 +2377,52 @@ func (h *Handler) RunHeartbeat(ctx context.Context, req *coordinatorv1.RunHeartb
 	return &coordinatorv1.RunHeartbeatResponse{CancelledRuns: cancelledRuns}, nil
 }
 
-func (h *Handler) refreshRunLease(ctx context.Context, attemptKey string, observedAt time.Time) error {
-	lease, err := h.dagRunLeaseStore.Get(ctx, attemptKey)
+// refreshRunLeaseAndRepair records a run heartbeat and undoes a stale-run
+// failure that was recorded while the lease was still fresh. It holds the run
+// lock that the zombie detector holds while it fails a run and deletes its
+// lease, so a heartbeat sees either the leased run or the failed run, never
+// the failed run still leased.
+func (h *Handler) refreshRunLeaseAndRepair(
+	ctx context.Context,
+	workerID string,
+	task *coordinatorv1.RunningTask,
+	observedAt time.Time,
+) error {
+	held := h.runLocks.lock(task.DagRunId)
+	defer h.runLocks.unlock(task.DagRunId, held)
+
+	leaseWasFresh, err := h.refreshRunLease(ctx, task, observedAt)
 	if err != nil {
 		return err
 	}
-	if lease != nil && observedAt.Before(lease.LastHeartbeatTime().Add(h.leaseRefreshWriteInterval())) {
-		return nil
+	// A lease that expired before this heartbeat justifies a stale-run
+	// failure, so the failure stands and the worker is told to stop.
+	if leaseWasFresh {
+		h.repairStaleLeaseFailureFromRunHeartbeat(ctx, workerID, task, observedAt)
 	}
-	return h.dagRunLeaseStore.Touch(ctx, attemptKey, observedAt)
+	return nil
+}
+
+// refreshRunLease records a run heartbeat on the lease and reports whether
+// the lease was still fresh when the heartbeat arrived. An expired lease of a
+// run that has already ended stays expired, so a later heartbeat cannot
+// treat it as fresh.
+func (h *Handler) refreshRunLease(ctx context.Context, task *coordinatorv1.RunningTask, observedAt time.Time) (bool, error) {
+	lease, err := h.dagRunLeaseStore.Get(ctx, task.AttemptKey)
+	if err != nil {
+		return false, err
+	}
+	fresh := lease != nil && lease.IsFresh(observedAt, h.staleLeaseThreshold)
+	if !fresh {
+		_, runStatus, err := h.resolveLatestAttemptForRunningTask(ctx, task)
+		if err == nil && runStatus != nil && runStatus.Status.IsTerminal() {
+			return false, nil
+		}
+	}
+	if lease != nil && observedAt.Before(lease.LastHeartbeatTime().Add(h.leaseRefreshWriteInterval())) {
+		return fresh, nil
+	}
+	return fresh, h.dagRunLeaseStore.Touch(ctx, task.AttemptKey, observedAt)
 }
 
 func (h *Handler) repairStaleLeaseFailureFromRunHeartbeat(
@@ -1872,6 +2565,8 @@ func (h *Handler) listHealthyWorkers(ctx context.Context) ([]dispatch.WorkerHear
 				WorkerID:        hb.workerID,
 				Labels:          hb.labels,
 				LastHeartbeatAt: hb.lastHeartbeatAt.UnixMilli(),
+
+				ConnectionTokens: hb.connectionTokens,
 			})
 		}
 		h.mu.Unlock()
@@ -1943,8 +2638,11 @@ func (h *Handler) refreshLeaseForRunningTask(ctx context.Context, workerID strin
 		return
 	}
 
-	runStatus.LeaseAt = observedAt.UnixMilli()
-	if err := attempt.Write(ctx, *runStatus); err != nil {
+	// Every heartbeat reads the status, so the read stays cached and the
+	// change goes to a copy.
+	refreshed := *runStatus
+	refreshed.LeaseAt = observedAt.UnixMilli()
+	if err := attempt.Write(ctx, refreshed); err != nil {
 		logger.Warn(ctx, "Failed to persist heartbeat lease refresh",
 			tag.RunID(task.DagRunId),
 			tag.WorkerID(workerID),
@@ -1998,25 +2696,19 @@ func (h *Handler) leaseRefreshWriteInterval() time.Duration {
 	return interval
 }
 
-func anyWorkerMatches(workers []dispatch.WorkerHeartbeatRecord, selector map[string]string, targetWorkerID string) bool {
+// anyWorkerMatches reports whether a worker matches selector and
+// targetWorkerID, and asks for connection tokens when
+// needsConnectionTokens is set.
+func anyWorkerMatches(workers []dispatch.WorkerHeartbeatRecord, selector map[string]string, targetWorkerID string, needsConnectionTokens bool) bool {
 	for _, worker := range workers {
+		if needsConnectionTokens && !worker.ConnectionTokens {
+			continue
+		}
 		if dispatch.WorkerHeartbeatMatches(worker, selector, targetWorkerID) {
 			return true
 		}
 	}
 	return false
-}
-
-func matchesSelector(workerLabels, selector map[string]string) bool {
-	if len(selector) == 0 {
-		return true
-	}
-	for key, value := range selector {
-		if workerLabels[key] != value {
-			return false
-		}
-	}
-	return true
 }
 
 func (h *Handler) collectAndRemoveStaleHeartbeats() []*heartbeatInfo {
@@ -2169,6 +2861,7 @@ func (h *Handler) ReportStatus(ctx context.Context, req *coordinatorv1.ReportSta
 		}
 		if bootstrapped {
 			h.transformLogPaths(dagRunStatus)
+			h.keepLegacyLogPaths(nil, dagRunStatus)
 			if err := h.transformArtifactPaths(ctx, bootstrappedAttempt, nil, dagRunStatus); err != nil {
 				return nil, status.Error(codes.Internal, "failed to resolve artifact path: "+err.Error())
 			}
@@ -2199,7 +2892,7 @@ func (h *Handler) ReportStatus(ctx context.Context, req *coordinatorv1.ReportSta
 	}
 
 	ownership := h.attemptOwnership()
-	if leaseMissing && latestStatus.Status != ir.NotStarted && !isTerminalRunStatus(latestStatus.Status) {
+	if leaseMissing && latestStatus.Status != ir.NotStarted && !latestStatus.Status.IsTerminal() {
 		logRejectedRemoteStatusUpdate(ctx, req.WorkerId, dagRunStatus, latestStatus, remoteAttemptRejectedLeaseInactive)
 		return &coordinatorv1.ReportStatusResponse{Accepted: false, Error: remoteAttemptRejectedLeaseInactive}, nil
 	}
@@ -2225,8 +2918,30 @@ func (h *Handler) ReportStatus(ctx context.Context, req *coordinatorv1.ReportSta
 	if err := h.transformArtifactPaths(ctx, latestAttempt, latestStatus, dagRunStatus); err != nil {
 		return nil, status.Error(codes.Internal, "failed to resolve artifact path: "+err.Error())
 	}
+	h.keepLegacyLogPaths(latestStatus, dagRunStatus)
 	if len(latestStatus.Labels) > 0 {
 		dagRunStatus.Labels = append([]string(nil), latestStatus.Labels...)
+	}
+	// A worker's failure report is built from the task and lacks these.
+	if latestStatus.RetryDisabled {
+		dagRunStatus.RetryDisabled = true
+	}
+	if dagRunStatus.TriggerSubject == nil {
+		dagRunStatus.TriggerSubject = latestStatus.TriggerSubject
+	}
+	// A worker that predates node lists reports neither, and both must
+	// outlive its report so a retry stays narrowed.
+	if len(dagRunStatus.TargetNodes) == 0 && len(latestStatus.TargetNodes) > 0 {
+		dagRunStatus.TargetNodes = append([]string(nil), latestStatus.TargetNodes...)
+	}
+	if dagRunStatus.NodeList == nil && latestStatus.NodeList != nil {
+		record := *latestStatus.NodeList
+		dagRunStatus.NodeList = &record
+	}
+	// So must the worker node a run was started bound to, which keeps its
+	// retries on that worker.
+	if dagRunStatus.BoundWorker == "" {
+		dagRunStatus.BoundWorker = latestStatus.BoundWorker
 	}
 
 	attempt := latestAttempt
@@ -2286,6 +3001,24 @@ func (h *Handler) ReportStatus(ctx context.Context, req *coordinatorv1.ReportSta
 	return &coordinatorv1.ReportStatusResponse{Accepted: true}, nil
 }
 
+// sameTimestamp reports whether two recorded times are the same instant. A
+// writer from before timestamps carried milliseconds drops the fraction, so a
+// value without one matches any time in the same second.
+func sameTimestamp(a, b string) bool {
+	if a == b {
+		return true
+	}
+	ta, errA := stringutil.ParseTime(a)
+	tb, errB := stringutil.ParseTime(b)
+	if errA != nil || errB != nil || ta.IsZero() || tb.IsZero() {
+		return false
+	}
+	if !strings.Contains(a, ".") || !strings.Contains(b, ".") {
+		return ta.Truncate(time.Second).Equal(tb.Truncate(time.Second))
+	}
+	return ta.Equal(tb)
+}
+
 func preservesCompletedManualActions(current, incoming *ir.DAGRunStatus) bool {
 	if current == nil || incoming == nil {
 		return false
@@ -2311,7 +3044,7 @@ func preservesCompletedManualActions(current, incoming *ir.DAGRunStatus) bool {
 			return false
 		}
 		if (completedHumanTask || completedApproval) &&
-			(next.Status != node.Status || next.FinishedAt != node.FinishedAt) {
+			(next.Status != node.Status || !sameTimestamp(next.FinishedAt, node.FinishedAt)) {
 			return false
 		}
 		if completedHumanTask &&
@@ -2363,7 +3096,7 @@ func (h *Handler) closeCachedInactiveAttempt(
 	if status == nil || attempt == nil {
 		return
 	}
-	if status.Status != ir.Waiting && !isTerminalRunStatus(status.Status) {
+	if status.Status != ir.Waiting && !status.Status.IsTerminal() {
 		return
 	}
 	h.closeCachedAttemptForRun(ctx, context.WithoutCancel(ctx), status.DAGRunID, attempt.ID())
@@ -2407,7 +3140,7 @@ func (h *Handler) bootstrapMissingSubAttempt(
 		}
 		return nil, false, fmt.Errorf("read root status: %w", err)
 	}
-	if rootStatus == nil || isTerminalRunStatus(rootStatus.Status) {
+	if rootStatus == nil || rootStatus.Status.IsTerminal() {
 		return nil, false, nil
 	}
 
@@ -2438,9 +3171,7 @@ func (h *Handler) bootstrapMissingSubAttempt(
 		runStatus.WorkerID = reportingWorkerID
 	}
 
-	h.attemptsMu.Lock()
-	h.openAttempts[runStatus.DAGRunID] = attempt
-	h.attemptsMu.Unlock()
+	h.cacheOpenAttempt(ctx, runStatus.DAGRunID, attempt)
 
 	return attempt, true, nil
 }
@@ -2488,75 +3219,112 @@ func (h *Handler) sameAttemptCancellationRequested(
 	return aborting
 }
 
-// transformLogPaths rewrites worker-local log paths to coordinator paths.
+// transformLogPaths rewrites worker-local log paths to coordinator paths, as
+// this version names them. keepLegacyLogPaths then corrects the paths of a
+// run in flight across an upgrade.
 func (h *Handler) transformLogPaths(status *ir.DAGRunStatus) {
 	if h.logDir == "" {
 		return
 	}
+	dagName, dagRunID, attemptID := logAttempt(status)
+	stdout := StreamTypeToExtension(coordinatorv1.LogStreamType_LOG_STREAM_TYPE_STDOUT)
+	stderr := StreamTypeToExtension(coordinatorv1.LogStreamType_LOG_STREAM_TYPE_STDERR)
+	logNodes(status, func(node *ir.Node, name string) {
+		node.Stdout = attemptLogFile(h.logDir, dagName, dagRunID, attemptID, stepLogFile(name, stdout))
+		node.Stderr = attemptLogFile(h.logDir, dagName, dagRunID, attemptID, stepLogFile(name, stderr))
+	})
+	status.Log = attemptLogFile(h.logDir, dagName, dagRunID, attemptID, schedulerLogFile)
+}
 
-	dagName := status.Name
-	dagRunID := status.DAGRunID
-	attemptID := status.AttemptID
-
-	// For sub-DAGs, logs are stored under root DAG's directory
-	if status.Root.ID != "" && status.Root.ID != dagRunID {
-		dagName = status.Root.Name
-		dagRunID = status.Root.ID
+// keepLegacyLogPaths points the log paths of a run in flight across an
+// upgrade back at the files a released version named, which the log handler
+// goes on writing (see attemptLogPath). Only a path that latest, the status
+// stored before, does not hold already is checked, so a run this version
+// started reaches the file system on its first report only. A nil latest
+// checks every path.
+func (h *Handler) keepLegacyLogPaths(latest, status *ir.DAGRunStatus) {
+	if h.logDir == "" {
+		return
 	}
+	stored := map[string]*ir.Node{}
+	if latest != nil {
+		logNodes(latest, func(node *ir.Node, name string) { stored[name] = node })
+	}
+	dagName, dagRunID, attemptID := logAttempt(status)
+	names := logStepNames(status)
+	steps := func() []string { return names }
+	stdout := StreamTypeToExtension(coordinatorv1.LogStreamType_LOG_STREAM_TYPE_STDOUT)
+	stderr := StreamTypeToExtension(coordinatorv1.LogStreamType_LOG_STREAM_TYPE_STDERR)
+	logNodes(status, func(node *ir.Node, name string) {
+		prev := stored[name]
+		if prev == nil || prev.Stdout != node.Stdout {
+			node.Stdout = stepLogPath(h.logDir, dagName, dagRunID, attemptID, name, stdout, steps)
+		}
+		if prev == nil || prev.Stderr != node.Stderr {
+			node.Stderr = stepLogPath(h.logDir, dagName, dagRunID, attemptID, name, stderr, steps)
+		}
+	})
+	if latest == nil || latest.Log != status.Log {
+		status.Log = schedulerLogPath(h.logDir, dagName, dagRunID, attemptID)
+	}
+}
 
+// logAttempt returns the DAG, run, and attempt that name the coordinator
+// directory of a run's logs. A sub-DAG run keeps its logs under its root run.
+func logAttempt(status *ir.DAGRunStatus) (dagName, dagRunID, attemptID string) {
+	dagName, dagRunID, attemptID = status.Name, status.DAGRunID, status.AttemptID
+	if status.Root.ID != "" && status.Root.ID != dagRunID {
+		dagName, dagRunID = status.Root.Name, status.Root.ID
+	}
 	// Use dagRunID as attemptID if not set (matches log_handler.go logic)
 	if attemptID == "" {
 		attemptID = status.DAGRunID
 	}
+	return dagName, dagRunID, attemptID
+}
 
-	// Helper to compute coordinator log path
-	computePath := func(stepName string, streamType coordinatorv1.LogStreamType) string {
-		ext := StreamTypeToExtension(streamType)
-		filename := fmt.Sprintf("%s.%s", fileutil.SafeName(stepName), ext)
-		return filepath.Join(
-			h.logDir,
-			fileutil.SafeName(dagName),
-			fileutil.SafeName(dagRunID),
-			fileutil.SafeName(attemptID),
-			filename,
-		)
-	}
-
-	// Transform node log paths
-	transformNode := func(node *ir.Node, fallbackName string) {
+// logNodes calls fn with each node of a run and the name the coordinator
+// keeps its logs under.
+func logNodes(status *ir.DAGRunStatus, fn func(node *ir.Node, name string)) {
+	visit := func(node *ir.Node, fallbackName string) {
 		if node == nil {
 			return
 		}
 		// Use step name, or fallback for handler nodes with empty names
-		stepName := node.Step.Name
-		if stepName == "" {
-			stepName = fallbackName
+		name := node.Step.Name
+		if name == "" {
+			name = fallbackName
 		}
-		node.Stdout = computePath(stepName, coordinatorv1.LogStreamType_LOG_STREAM_TYPE_STDOUT)
-		node.Stderr = computePath(stepName, coordinatorv1.LogStreamType_LOG_STREAM_TYPE_STDERR)
+		fn(node, name)
 	}
-
-	// Transform all regular nodes
 	for _, node := range status.Nodes {
-		transformNode(node, "step")
+		visit(node, "step")
 	}
+	visit(status.OnInit, "on_init")
+	visit(status.OnExit, "on_exit")
+	visit(status.OnSuccess, "on_success")
+	visit(status.OnFailure, "on_failure")
+	visit(status.OnAbort, "on_abort")
+	visit(status.OnWait, "on_wait")
+}
 
-	// Transform handler nodes with explicit fallback names
-	transformNode(status.OnInit, "on_init")
-	transformNode(status.OnExit, "on_exit")
-	transformNode(status.OnSuccess, "on_success")
-	transformNode(status.OnFailure, "on_failure")
-	transformNode(status.OnAbort, "on_abort")
-	transformNode(status.OnWait, "on_wait")
+// logStepNames returns the names the coordinator keeps the logs of a run's
+// steps under.
+func logStepNames(status *ir.DAGRunStatus) []string {
+	var names []string
+	logNodes(status, func(_ *ir.Node, name string) { names = append(names, name) })
+	return names
+}
 
-	// Transform scheduler log path
-	status.Log = filepath.Join(
-		h.logDir,
-		fileutil.SafeName(dagName),
-		fileutil.SafeName(dagRunID),
-		fileutil.SafeName(attemptID),
-		"scheduler.log",
-	)
+// runLogStepNames returns the names the coordinator keeps the logs of the
+// steps of a chunk's run under, or none when the run cannot be read.
+func (h *Handler) runLogStepNames(ctx context.Context, chunk *coordinatorv1.LogChunk) []string {
+	root := ir.DAGRunRef{Name: chunk.RootDagRunName, ID: chunk.RootDagRunId}
+	_, runStatus, err := h.resolveLatestAttempt(ctx, chunk.DagName, chunk.DagRunId, root)
+	if err != nil || runStatus == nil {
+		return nil
+	}
+	return logStepNames(runStatus)
 }
 
 // transformArtifactPaths rewrites worker-local artifact directories to coordinator paths.
@@ -2781,6 +3549,7 @@ func (h *Handler) StreamLogs(stream coordinatorv1.CoordinatorService_StreamLogsS
 
 	// Delegate to the log handler
 	logHandler := newLogHandler(h.logDir)
+	logHandler.stepNames = func(chunk *coordinatorv1.LogChunk) []string { return h.runLogStepNames(stream.Context(), chunk) }
 	if h.dagRunLeaseStore != nil {
 		logHandler.attemptValidator = h.validateAttempt
 	}
@@ -2946,6 +3715,8 @@ func (h *Handler) WaitZombieDetector() {
 
 // detectAndCleanupZombies checks for stale workers and marks their tasks as failed.
 func (h *Handler) detectAndCleanupZombies(ctx context.Context) {
+	h.reconcileWorkerNodes(ctx)
+
 	// Pass 1: clean up stale worker presence records used for discovery.
 	if h.workerHeartbeatStore != nil {
 		_, _ = h.workerHeartbeatStore.DeleteStale(ctx, time.Now().Add(-h.staleHeartbeatThreshold))
@@ -2962,6 +3733,9 @@ func (h *Handler) detectAndCleanupZombies(ctx context.Context) {
 
 	// Pass 3: held dispatches whose wait for a matching worker has passed.
 	h.expireHeldDispatches(ctx, time.Now().UTC())
+
+	// Pass 4: pending dispatches left behind by runs that moved on.
+	h.dropOrphanedDispatches(ctx, time.Now().UTC())
 }
 
 func (h *Handler) cleanupWorkspaceBundles(ctx context.Context, now time.Time) {
@@ -3142,7 +3916,7 @@ func (h *Handler) reconcileLease(ctx context.Context, lease dispatch.DAGRunLease
 		return
 	}
 
-	reconciledStatus, repaired, err := h.repairStaleRun(ctx, runStatus, attemptID, workerID)
+	reconciledStatus, repaired, err := h.repairStaleRun(ctx, runStatus, attemptID, workerID, lease.AttemptKey)
 	if err != nil {
 		logger.Error(ctx, "Failed to confirm stale distributed run from lease reconciliation",
 			tag.DAG(lease.DAGRun.Name),
@@ -3153,10 +3927,6 @@ func (h *Handler) reconcileLease(ctx context.Context, lease dispatch.DAGRunLease
 		return
 	}
 	if repaired {
-		ownership.deleteTracking(ctx, context.WithoutCancel(ctx), lease.DAGRun, lease.AttemptKey,
-			"Failed to delete stale distributed lease after confirmed failure",
-			"Failed to delete active distributed run after confirmed failure",
-		)
 		logger.Warn(ctx, "Marked stale distributed run as FAILED",
 			tag.DAG(lease.DAGRun.Name),
 			tag.RunID(lease.DAGRun.ID),
@@ -3167,7 +3937,7 @@ func (h *Handler) reconcileLease(ctx context.Context, lease dispatch.DAGRunLease
 	if reconciledStatus == nil {
 		return
 	}
-	if reconciledStatus.AttemptID != attemptID || (!reconciledStatus.Status.IsActive() && reconciledStatus.Status != ir.NotStarted) {
+	if reconciledStatus.AttemptID != attemptID || reconciledStatus.Status.IsTerminal() {
 		ownership.deleteTracking(ctx, context.WithoutCancel(ctx), lease.DAGRun, lease.AttemptKey,
 			"Failed to delete superseded distributed lease after reconciliation",
 			"Failed to delete superseded active distributed run after reconciliation",
@@ -3184,6 +3954,7 @@ func (h *Handler) repairStaleRun(
 	status *ir.DAGRunStatus,
 	fallbackAttemptID string,
 	fallbackWorkerID string,
+	attemptKey string,
 ) (*ir.DAGRunStatus, bool, error) {
 	repairCtx := context.WithoutCancel(ctx)
 	if status != nil && status.DAGRunID != "" {
@@ -3197,13 +3968,22 @@ func (h *Handler) repairStaleRun(
 		h.closeCachedAttemptForRun(ctx, repairCtx, status.DAGRunID, attemptID)
 	}
 
-	return runtime.RepairStaleRemoteRun(repairCtx, runtime.StaleRunRepairConfig{
+	reconciledStatus, repaired, err := runtime.RepairStaleRemoteRun(repairCtx, runtime.StaleRunRepairConfig{
 		DAGRunRepository:              h.dagRunRepository,
 		DAGRunLeaseStore:              h.dagRunLeaseStore,
 		WorkerHeartbeatStore:          h.workerHeartbeatStore,
 		StaleLeaseThreshold:           h.staleLeaseThreshold,
 		StaleWorkerHeartbeatThreshold: h.staleHeartbeatThreshold,
 	}, status, fallbackAttemptID, fallbackWorkerID)
+	if err == nil && repaired {
+		// The lease goes in the same critical section as the failure, so a
+		// run heartbeat never finds the failed run still leased.
+		h.attemptOwnership().deleteTracking(ctx, repairCtx, status.DAGRun(), attemptKey,
+			"Failed to delete stale distributed lease after confirmed failure",
+			"Failed to delete active distributed run after confirmed failure",
+		)
+	}
+	return reconciledStatus, repaired, err
 }
 
 func (h *Handler) reconcileRemoteStatuses(ctx context.Context, now time.Time) {
@@ -3234,7 +4014,7 @@ func (h *Handler) reconcileRemoteStatuses(ctx context.Context, now time.Time) {
 			continue
 		}
 
-		reconciledStatus, repaired, err := h.repairStaleRun(ctx, status, leaseState.attemptID, status.WorkerID)
+		reconciledStatus, repaired, err := h.repairStaleRun(ctx, status, leaseState.attemptID, status.WorkerID, leaseState.attemptKey)
 		if err != nil {
 			logger.Error(ctx, "Failed to confirm stale orphaned distributed run",
 				tag.DAG(status.Name),
@@ -3245,16 +4025,12 @@ func (h *Handler) reconcileRemoteStatuses(ctx context.Context, now time.Time) {
 			continue
 		}
 		if repaired {
-			ownership.deleteTracking(ctx, context.WithoutCancel(ctx), status.DAGRun(), leaseState.attemptKey,
-				"Failed to delete orphaned distributed lease after confirmed failure",
-				"Failed to delete orphaned active distributed run after confirmed failure",
-			)
 			continue
 		}
 		if reconciledStatus == nil {
 			continue
 		}
-		if reconciledStatus.AttemptID != leaseState.attemptID || (!reconciledStatus.Status.IsActive() && reconciledStatus.Status != ir.NotStarted) {
+		if reconciledStatus.AttemptID != leaseState.attemptID || reconciledStatus.Status.IsTerminal() {
 			ownership.deleteTracking(ctx, context.WithoutCancel(ctx), status.DAGRun(), leaseState.attemptKey,
 				"Failed to delete superseded orphaned distributed lease after reconciliation",
 				"Failed to delete superseded orphaned active distributed run after reconciliation",
@@ -3338,7 +4114,7 @@ func (h *Handler) reconcileActiveRuns(ctx context.Context, now time.Time) {
 			continue
 		}
 
-		reconciledStatus, repaired, err := h.repairStaleRun(ctx, runStatus, record.AttemptID, workerID)
+		reconciledStatus, repaired, err := h.repairStaleRun(ctx, runStatus, record.AttemptID, workerID, record.AttemptKey)
 		if err != nil {
 			logger.Error(ctx, "Failed to confirm stale indexed distributed run",
 				tag.DAG(record.DAGRun.Name),
@@ -3349,16 +4125,12 @@ func (h *Handler) reconcileActiveRuns(ctx context.Context, now time.Time) {
 			continue
 		}
 		if repaired {
-			ownership.deleteTracking(ctx, context.WithoutCancel(ctx), record.DAGRun, record.AttemptKey,
-				"Failed to delete stale indexed distributed lease after confirmed failure",
-				"Failed to delete stale indexed active distributed run after confirmed failure",
-			)
 			continue
 		}
 		if reconciledStatus == nil {
 			continue
 		}
-		if reconciledStatus.AttemptID != record.AttemptID || (!reconciledStatus.Status.IsActive() && reconciledStatus.Status != ir.NotStarted) {
+		if reconciledStatus.AttemptID != record.AttemptID || reconciledStatus.Status.IsTerminal() {
 			ownership.deleteTracking(ctx, context.WithoutCancel(ctx), record.DAGRun, record.AttemptKey,
 				"Failed to delete superseded indexed distributed lease after reconciliation",
 				"Failed to delete superseded indexed active distributed run after reconciliation",
@@ -3545,7 +4317,7 @@ func (h *Handler) failCurrentRemoteAttempt(
 		)
 		return
 	}
-	if status.AttemptID != attemptID || (!status.Status.IsActive() && status.Status != ir.NotStarted) {
+	if status.AttemptID != attemptID || status.Status.IsTerminal() {
 		h.attemptOwnership().deleteTracking(ctx, storeCtx, dagRun, attemptKey,
 			"Failed to delete superseded distributed lease",
 			"Failed to delete superseded active distributed run",
@@ -3637,14 +4409,14 @@ func (h *Handler) markRunFailed(ctx context.Context, dagName, dagRunID, reason s
 		defer h.closeCachedAttemptForRun(ctx, storeCtx, dagRunID, attempt.ID())
 	}
 
-	dagRunStatus, err := attempt.ReadStatus(storeCtx)
+	dagRunStatus, err := attempt.ReadStatusUncached(storeCtx)
 	if err != nil {
 		logger.Error(ctx, "Failed to read status for zombie cleanup",
 			tag.DAG(dagName), tag.RunID(dagRunID), tag.Error(err))
 		return
 	}
 
-	if !dagRunStatus.Status.IsActive() && dagRunStatus.Status != ir.NotStarted {
+	if dagRunStatus.Status.IsTerminal() {
 		return
 	}
 
@@ -3796,7 +4568,7 @@ func finalizeNotStartedCancellation(ctx context.Context, attempt dagrun.Attempt)
 		return nil
 	}
 
-	status, err := attempt.ReadStatus(ctx)
+	status, err := attempt.ReadStatusUncached(ctx)
 	if err != nil {
 		return fmt.Errorf("read attempt status: %w", err)
 	}

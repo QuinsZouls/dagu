@@ -6,8 +6,11 @@ package harness
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
+	"math/rand/v2"
 	"net"
 	"os"
 	"os/exec"
@@ -43,10 +46,34 @@ type Process struct {
 	t        *testing.T
 	proc     *cmdutil.ManagedProcess
 	done     chan struct{}
-	stdout   *bytes.Buffer
-	stderr   *bytes.Buffer
+	stdout   *lockedBuffer
+	stderr   *lockedBuffer
 	err      error
 	stopOnce sync.Once
+}
+
+// lockedBuffer is a buffer that a test can read while the command still writes to it.
+type lockedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *lockedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+// Output returns what the command wrote to stdout and stderr until now. It is safe to call
+// while the command runs.
+func (p *Process) Output() string {
+	return p.stdout.String() + p.stderr.String()
 }
 
 // ExitCode returns the command's process exit code.
@@ -81,7 +108,8 @@ func WaitTimeout(t *testing.T) time.Duration {
 	return commandTimeout(t)
 }
 
-// NewRunner creates an isolated project seeded with package-local testdata.
+// NewRunner creates an isolated project seeded with package-local testdata,
+// or an empty one for a package without testdata.
 func NewRunner(t *testing.T) *Runner {
 	t.Helper()
 
@@ -89,10 +117,18 @@ func NewRunner(t *testing.T) *Runner {
 		t:   t,
 		dir: t.TempDir(),
 	}
-	if err := os.CopyFS(r.dir, os.DirFS("testdata")); err != nil {
+	if err := os.CopyFS(r.dir, os.DirFS("testdata")); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		r.t.Fatalf("copying testdata: %v", err)
 	}
 	return r
+}
+
+// InDir returns a runner whose commands run in dir, an absolute directory,
+// instead of the isolated project.
+func (r *Runner) InDir(dir string) *Runner {
+	clone := *r
+	clone.dir = dir
+	return &clone
 }
 
 // WithCommandTimeout gives each of the runner's commands timeout instead of
@@ -126,8 +162,8 @@ func (r *Runner) RunWithStdin(env []string, stdin io.Reader, args ...string) *Re
 func (r *Runner) StartWithEnv(env []string, args ...string) *Process {
 	r.t.Helper()
 
-	stdout := &bytes.Buffer{}
-	stderr := &bytes.Buffer{}
+	stdout := &lockedBuffer{}
+	stderr := &lockedBuffer{}
 	// Binary-level tests intentionally execute the configured Dagu binary.
 	cmd := exec.Command(daguBinary(r.t), args...) //nolint:gosec
 	cmd.Dir = r.dir
@@ -157,19 +193,35 @@ func (r *Runner) StartWithEnv(env []string, args ...string) *Process {
 	return process
 }
 
-// FreePort reserves and releases a loopback TCP port for a test service.
+// Test service ports come from below the default ephemeral port ranges of
+// Linux (32768 and up), macOS, and Windows (49152 and up). The kernel hands
+// out ports in those ranges to outgoing connections and port-0 binds, so a
+// port found free there can be taken by any connection on the machine before
+// the service binds it.
+const (
+	servicePortMin = 10000
+	servicePortMax = 32000
+	// servicePortAttempts bounds the search for a port no one has bound.
+	servicePortAttempts = 100
+)
+
+// FreePort returns a loopback TCP port, outside the ephemeral range, that is
+// free for a test service to bind.
 func FreePort(t *testing.T) int {
 	t.Helper()
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("reserving TCP port: %v", err)
-	}
-	defer func() {
+	for range servicePortAttempts {
+		port := servicePortMin + rand.IntN(servicePortMax-servicePortMin) //nolint:gosec // Spreads test ports; needs no unpredictability.
+		listener, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", port))
+		if err != nil {
+			continue
+		}
 		if err := listener.Close(); err != nil {
 			t.Fatalf("releasing TCP port: %v", err)
 		}
-	}()
-	return listener.Addr().(*net.TCPAddr).Port
+		return port
+	}
+	t.Fatalf("no free TCP port between %d and %d", servicePortMin, servicePortMax)
+	return 0
 }
 
 // Done is closed after the command exits.
@@ -202,9 +254,38 @@ func (p *Process) Stop() {
 	<-p.done
 }
 
+// Kill ends the command at once, without the graceful shutdown Stop requests,
+// and waits for it to exit.
+func (p *Process) Kill() {
+	p.t.Helper()
+	_, _ = p.proc.Stop(cmdutil.StopRequest{
+		Intent: cmdutil.ForceTermination(),
+		Reason: cmdutil.StopReasonShutdown,
+	})
+	<-p.done
+}
+
 // stopGracePeriod bounds how long a managed process gets to shut down
 // gracefully before its process group is force-killed.
 const stopGracePeriod = 5 * time.Second
+
+// PID returns the command's process ID.
+func (p *Process) PID() int {
+	return p.proc.PID()
+}
+
+// ExitCode returns the process exit code after the command exits.
+func (p *Process) ExitCode() int {
+	p.t.Helper()
+	<-p.done
+	if exitErr, ok := errors.AsType[*exec.ExitError](p.err); ok {
+		return exitErr.ExitCode()
+	}
+	if p.err != nil {
+		p.t.Fatalf("waiting for command: %v", p.err)
+	}
+	return 0
+}
 
 // FailureOutput returns captured output after the command exits.
 func (p *Process) FailureOutput() string {
