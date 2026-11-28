@@ -291,6 +291,26 @@ func withOnInit(step ir.Step) runnerOption {
 	}
 }
 
+func withSkipHandlers() runnerOption {
+	return func(cfg *runtime.Config) {
+		cfg.SkipHandlers = true
+	}
+}
+
+// withSkipWaits skips waits for every step except the kept ones.
+func withSkipWaits(kept ...string) runnerOption {
+	return func(cfg *runtime.Config) {
+		cfg.SkipWaits = true
+		cfg.KeepWaits = kept
+	}
+}
+
+func withDelay(d time.Duration) runnerOption {
+	return func(cfg *runtime.Config) {
+		cfg.Delay = d
+	}
+}
+
 func withOnSuccess(step ir.Step) runnerOption {
 	return func(cfg *runtime.Config) {
 		cfg.OnSuccess = &step
@@ -360,16 +380,22 @@ type planHelper struct {
 	testHelper
 	*runtime.Plan
 	workDir string
+	// steps are the steps of the DAG the run context carries.
+	steps []ir.Step
+	// localDAGs are the local DAGs of the DAG the run context carries.
+	localDAGs map[string]*ir.DAG
+	// contextOpts are applied to the run context.
+	contextOpts []runtime.ContextOption
 }
 
 func (ph planHelper) assertRun(t *testing.T, expectedStatus ir.Status) runResult {
 	t.Helper()
 
-	dag := &ir.DAG{Name: "test_dag", WorkingDir: ph.workDir}
+	dag := &ir.DAG{Name: "test_dag", WorkingDir: ph.workDir, Steps: ph.steps, LocalDAGs: ph.localDAGs}
 	logFilename := fmt.Sprintf("%s_%s.log", dag.Name, ph.cfg.DAGRunID)
 	logFilePath := path.Join(ph.cfg.LogDir, logFilename)
 
-	ctx := runtime.NewContext(ph.Context, dag, ph.cfg.DAGRunID, logFilePath)
+	ctx := runtime.NewContext(ph.Context, dag, ph.cfg.DAGRunID, logFilePath, ph.contextOpts...)
 
 	progressCh := make(chan runtime.ProgressUpdate)
 	drained := drainProgress(progressCh)

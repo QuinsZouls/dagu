@@ -8,6 +8,8 @@ import (
 	"io"
 	"maps"
 	"strings"
+	"sync/atomic"
+	"time"
 
 	"github.com/dagucloud/dagu/v2/internal/build"
 	"github.com/dagucloud/dagu/v2/internal/cmn/config"
@@ -15,27 +17,42 @@ import (
 	"github.com/dagucloud/dagu/v2/internal/cmn/runenv"
 	"github.com/dagucloud/dagu/v2/internal/cmn/stringutil"
 	cmnvalue "github.com/dagucloud/dagu/v2/internal/cmn/value"
+	"github.com/dagucloud/dagu/v2/internal/connection/broker"
 	"github.com/dagucloud/dagu/v2/internal/dagrun"
 	"github.com/dagucloud/dagu/v2/internal/dispatch"
+	"github.com/dagucloud/dagu/v2/internal/inventory"
 	"github.com/dagucloud/dagu/v2/internal/ir"
 	"github.com/dagucloud/dagu/v2/internal/runtime/runstate"
+	"github.com/dagucloud/dagu/v2/internal/runtime/untrusted"
 )
 
 const runtimeProfileOrigin = "runtime_profile"
 
 // Context contains the execution metadata for a dag-run.
 type Context struct {
-	DAGRunID             string
-	RootDAGRun           ir.DAGRunRef
-	RetryPath            dagrun.RetryPath
-	IncludeDownstream    bool
-	BypassPreconditions  bool
-	AttemptID            string
-	WorkerID             string
-	TriggerType          ir.TriggerType
-	TriggerActor         string
-	RunStartedAt         string
-	ScheduleTime         string
+	DAGRunID            string
+	RootDAGRun          ir.DAGRunRef
+	RetryPath           dagrun.RetryPath
+	IncludeDownstream   bool
+	BypassPreconditions bool
+	AttemptID           string
+	WorkerID            string
+	// Project names the run's project while projects are on. It is empty
+	// for a run on a worker.
+	Project      string
+	TriggerType  ir.TriggerType
+	TriggerActor string
+	RunStartedAt string
+	ScheduleTime string
+	// IntervalStart, NextScheduledAt, and ScheduleTimezone describe the
+	// window the run's schedule slot owns, as resolved by context.run.*.
+	IntervalStart    string
+	NextScheduledAt  string
+	ScheduleTimezone string
+	// ScheduleWindow is the same window, as child runs inherit it.
+	ScheduleWindow ir.ScheduleWindow
+	// Dates are the run's dates, as ${dates.NAME} inserts them.
+	Dates                cmnvalue.Values
 	DAG                  *ir.DAG
 	DAGLoader            DAGLoader
 	BaseEnv              *config.BaseEnv
@@ -54,6 +71,90 @@ type Context struct {
 	LogWriterFactory     LogWriterFactory     // For remote log streaming (nil = use local files)
 	DefaultExecMode      config.ExecutionMode // Server-level default execution mode (local or distributed)
 	NoReuse              bool
+	Nodes                NodeSelector        // Inventory nodes for steps with nodes (RFC 012)
+	HostKeys             TrustedHostKeys     // Host keys trusted for nodes (RFC 012)
+	Connections          Connections         // Connections the DAG declares (Spec 107)
+	Node                 *cmnvalue.BoundNode // The node a bound run reads as ${node.*} (RFC 013)
+	RedirectRoot         RedirectRoot
+	// SecretValues, when non-nil, holds the secret values the run resolved
+	// its secrets from in place of their providers.
+	SecretValues map[string]string
+	// RunWorkDir is the work directory of the run (DAG_RUN_WORK_DIR). Unlike
+	// the variable, a step cannot change it.
+	RunWorkDir string
+	// HasUntrustedStep reports whether a step of DAG is untrusted.
+	HasUntrustedStep bool
+	// StepGate lets an isolated untrusted step hold the run alone. It is nil
+	// in a run without an untrusted step.
+	StepGate *StepGate
+	// TargetNodes narrows the steps with nodes of the run and of its child
+	// runs to the nodes it names (RFC 013 §Narrowing a run).
+	TargetNodes []string
+	// NodeList records what the steps with nodes of a narrowed run did with
+	// its list, foreach bodies, handlers, and dag.run child runs included.
+	// Nil without a list.
+	NodeList *NodeListOutcome
+}
+
+// NodeListOutcome records whether a step with nodes of a narrowed run was
+// skipped because the list named none of its nodes, and whether one ran on a
+// listed node. It is safe for concurrent use.
+type NodeListOutcome struct {
+	skipped atomic.Bool
+	ran     atomic.Bool
+}
+
+// NewNodeListOutcome starts the record of a narrowed run from what the
+// attempt it retries recorded, or empty when from is nil.
+func NewNodeListOutcome(from *ir.NodeListRecord) *NodeListOutcome {
+	o := &NodeListOutcome{}
+	if from != nil {
+		o.skipped.Store(from.Skipped)
+		o.ran.Store(from.Ran)
+	}
+	return o
+}
+
+// Record returns what o holds, for the run's status, or nil for a nil o.
+func (o *NodeListOutcome) Record() *ir.NodeListRecord {
+	if o == nil {
+		return nil
+	}
+	return &ir.NodeListRecord{Skipped: o.Skipped(), Ran: o.Ran()}
+}
+
+// MarkSkipped records a step skipped because the list named none of its
+// nodes.
+func (o *NodeListOutcome) MarkSkipped() {
+	if o != nil {
+		o.skipped.Store(true)
+	}
+}
+
+// MarkRan records a step that runs on listed nodes.
+func (o *NodeListOutcome) MarkRan() {
+	if o != nil {
+		o.ran.Store(true)
+	}
+}
+
+// Skipped reports whether a step was skipped because of the list.
+func (o *NodeListOutcome) Skipped() bool {
+	return o != nil && o.skipped.Load()
+}
+
+// Ran reports whether a step ran on listed nodes.
+func (o *NodeListOutcome) Ran() bool {
+	return o != nil && o.ran.Load()
+}
+
+// RedirectRoot moves the stdout and stderr redirect files of steps under Dir,
+// keeping each file's absolute path below it. The steps named in Keep, and
+// redirects to artifacts, write at their configured paths. The zero value
+// moves nothing.
+type RedirectRoot struct {
+	Dir  string
+	Keep []string
 }
 
 // LogWriterFactory creates log writers for step stdout/stderr.
@@ -147,6 +248,7 @@ type contextOptions struct {
 	inheritedEnvs      []cmnvalue.EnvEntry
 	defaultSecretEnvs  []string
 	secretEnvs         []string
+	maskedSecrets      map[string]string
 	profileDefaults    []string
 	profileDefaultSec  []string
 	profileSelected    []string
@@ -209,6 +311,14 @@ func WithWorkerID(workerID string) ContextOption {
 	}
 }
 
+// WithProject sets the name of the run's project, which every step gets as
+// DAGU_PROJECT.
+func WithProject(name string) ContextOption {
+	return func(o *contextOptions) {
+		o.Project = name
+	}
+}
+
 // WithTriggerType sets the DAG-run trigger type for value resolution.
 func WithTriggerType(triggerType ir.TriggerType) ContextOption {
 	return func(o *contextOptions) {
@@ -235,6 +345,40 @@ func WithScheduleTime(scheduleTime string) ContextOption {
 	return func(o *contextOptions) {
 		o.ScheduleTime = scheduleTime
 	}
+}
+
+// WithScheduleWindow sets the window the run's schedule slot owns for value
+// resolution.
+func WithScheduleWindow(window ir.ScheduleWindow) ContextOption {
+	return func(o *contextOptions) {
+		o.IntervalStart = contextInstant(window.Start)
+		o.NextScheduledAt = contextInstant(window.Next)
+		o.ScheduleTimezone = window.Timezone
+		o.ScheduleWindow = window
+	}
+}
+
+// WithBoundNode sets the node a bound run reads as ${node.*}.
+func WithBoundNode(node *cmnvalue.BoundNode) ContextOption {
+	return func(o *contextOptions) {
+		o.Node = node
+	}
+}
+
+// WithDates sets the run's dates for value resolution.
+func WithDates(dates []ir.DateValue) ContextOption {
+	return func(o *contextOptions) {
+		o.Dates = ir.DateTexts(dates)
+	}
+}
+
+// contextInstant formats an instant as context values carry it: UTC
+// RFC 3339, or empty when unknown.
+func contextInstant(t time.Time) string {
+	if t.IsZero() {
+		return ""
+	}
+	return t.UTC().Format(time.RFC3339)
 }
 
 // WithParams sets runtime parameters.
@@ -297,6 +441,14 @@ func WithSecrets(secrets []string) ContextOption {
 	}
 }
 
+// WithMaskedSecrets sets secret values that are masked in output but are not
+// environment variables, keyed by a label that is not a variable name.
+func WithMaskedSecrets(values map[string]string) ContextOption {
+	return func(o *contextOptions) {
+		o.maskedSecrets = values
+	}
+}
+
 // WithRuntimeProfileValues sets profile layers independently from inherited env.
 func WithRuntimeProfileValues(defaultEnvs, defaultSecrets, selectedEnvs, selectedSecrets []string) ContextOption {
 	return func(o *contextOptions) {
@@ -350,10 +502,77 @@ func WithMaterializationStore(store build.MaterializationStore) ContextOption {
 	}
 }
 
+// NodeSelector finds the project's inventory nodes.
+type NodeSelector interface {
+	// Select returns the nodes a selector matches, in name order.
+	Select(ctx context.Context, selector string) ([]inventory.ResolvedNode, error)
+	// Named returns the nodes names names, compared without case, and each
+	// node they connect through, in name order. A name of no node is left
+	// out.
+	Named(ctx context.Context, names []string) ([]inventory.ResolvedNode, error)
+}
+
+// WithNodeSelector sets where steps with nodes find their nodes.
+func WithNodeSelector(nodes NodeSelector) ContextOption {
+	return func(o *contextOptions) {
+		o.Nodes = nodes
+	}
+}
+
+// WithTargetNodes sets the nodes the run is narrowed to, and the record of
+// what its steps with nodes do with them, which a dag.run child run shares
+// with its parent.
+func WithTargetNodes(names []string, record *NodeListOutcome) ContextOption {
+	return func(o *contextOptions) {
+		o.TargetNodes = names
+		o.NodeList = record
+	}
+}
+
+// TrustedHostKeys finds the host key a user trusted for a node. Runs only
+// read trusted keys and never trust one.
+type TrustedHostKeys interface {
+	// Get returns the key trusted for node, or inventory.ErrNoTrustedHostKey.
+	Get(ctx context.Context, node string) (inventory.TrustedHostKey, error)
+}
+
+// WithHostKeys sets where connections to nodes find trusted host keys.
+func WithHostKeys(keys TrustedHostKeys) ContextOption {
+	return func(o *contextOptions) {
+		o.HostKeys = keys
+	}
+}
+
+// Connections hands out the connections that a run's DAG declares, and
+// their tokens.
+type Connections = broker.Connections
+
+// WithConnections sets where the run's steps get their connections.
+func WithConnections(conns Connections) ContextOption {
+	return func(o *contextOptions) {
+		o.Connections = conns
+	}
+}
+
 // WithNoReuse records that manifest hits are disabled for the run.
 func WithNoReuse(disabled bool) ContextOption {
 	return func(o *contextOptions) {
 		o.NoReuse = disabled
+	}
+}
+
+// WithRedirectRoot sets where the run writes step redirect files.
+func WithRedirectRoot(root RedirectRoot) ContextOption {
+	return func(o *contextOptions) {
+		o.RedirectRoot = root
+	}
+}
+
+// WithSecretValues records the secret values the run resolved its secrets
+// from in place of their providers.
+func WithSecretValues(values map[string]string) ContextOption {
+	return func(o *contextOptions) {
+		o.SecretValues = values
 	}
 }
 
@@ -433,7 +652,7 @@ func NewContext(
 	maps.Copy(baseForDAGEnv, managedEnvs)
 
 	runBuiltinContext := buildDAGRunBuiltinContext(dag, dagRunID, managedEnvs, options)
-	evaluatedDAGEnvs := evaluateDAGEnvRuntime(ctx, dag, params, baseForDAGEnv, runScoped, managedEnvs, runBuiltinContext)
+	evaluatedDAGEnvs := evaluateDAGEnvRuntime(ctx, dag, params, baseForDAGEnv, runScoped, managedEnvs, runBuiltinContext, options.Dates, options.Node)
 
 	secretEnvs := stringutil.KeyValuesToMap(options.secretEnvs)
 
@@ -470,6 +689,13 @@ func NewContext(
 	if len(secretEnvs) > 0 {
 		scope = scope.WithEntries(secretEnvs, cmnvalue.EnvSourceSecret)
 	}
+	// In a run with an untrusted step, git opens a bare repository only when
+	// the command names it (Spec 103, "Protections for later trusted steps").
+	hasUntrustedStep := dag.HasUntrustedStep()
+	if hasUntrustedStep {
+		scope = scope.WithEntries(untrusted.GitSafetyEntries(scope.Get), cmnvalue.EnvSourceDAGEnv)
+	}
+	scope = scope.WithMaskedSecrets(options.maskedSecrets)
 
 	// Fields the caller cannot set through an option, because they are derived
 	// from the required arguments or from the environment layering above.
@@ -478,6 +704,11 @@ func NewContext(
 	options.Shell = dag.Shell
 	options.BaseEnv = config.GetBaseEnv(ctx)
 	options.EnvScope = scope
+	options.RunWorkDir = options.workDir
+	options.HasUntrustedStep = hasUntrustedStep
+	if hasUntrustedStep {
+		options.StepGate = NewStepGate()
+	}
 
 	return context.WithValue(ctx, dagCtxKey{}, options.Context)
 }
@@ -490,6 +721,8 @@ func evaluateDAGEnvRuntime(
 	runScoped map[string]string,
 	protected map[string]string,
 	runBuiltinContext cmnvalue.BuiltinContext,
+	dates cmnvalue.Values,
+	node *cmnvalue.BoundNode,
 ) map[string]string {
 	var envList []string
 	var params cmnvalue.Values
@@ -540,14 +773,14 @@ func evaluateDAGEnvRuntime(
 		var field cmnvalue.Field
 		if i >= span.Start && i < span.End {
 			resolver = cmnvalue.NewResolver(
-				cmnvalue.StaticScope{},
-				cmnvalue.RuntimeScope{Env: completionScope, BuiltinContext: runBuiltinContext},
+				cmnvalue.StaticScope{Dates: dag.DateNames()},
+				cmnvalue.RuntimeScope{Env: completionScope, BuiltinContext: runBuiltinContext, Dates: dates, Node: node},
 			)
 			field = cmnvalue.DAGEnvCompletionField("env." + key)
 		} else {
 			resolver = cmnvalue.NewResolver(
-				cmnvalue.StaticScope{Params: paramDeclarations},
-				cmnvalue.RuntimeScope{Params: params, ParamsJSON: paramsJSON, Env: scope, BuiltinContext: runBuiltinContext},
+				cmnvalue.StaticScope{Params: paramDeclarations, Dates: dag.DateNames()},
+				cmnvalue.RuntimeScope{Params: params, ParamsJSON: paramsJSON, Env: scope, BuiltinContext: runBuiltinContext, Dates: dates, Node: node},
 			)
 			field = cmnvalue.RuntimeDAGEnvField("env." + key)
 		}
@@ -566,6 +799,16 @@ func evaluateDAGEnvRuntime(
 	return result
 }
 
+// CreationContext returns the context values a run has when it is created,
+// which a param's eval may read: the DAG name, the run ID, and the slot and
+// its window.
+func CreationContext(dagName, dagRunID, scheduleTime string, window ir.ScheduleWindow) cmnvalue.BuiltinContext {
+	options := &contextOptions{}
+	WithScheduleTime(scheduleTime)(options)
+	WithScheduleWindow(window)(options)
+	return buildDAGRunBuiltinContext(&ir.DAG{Name: dagName}, dagRunID, nil, options)
+}
+
 func buildDAGRunBuiltinContext(
 	dag *ir.DAG,
 	dagRunID string,
@@ -579,6 +822,10 @@ func buildDAGRunBuiltinContext(
 	addDAGRunBuiltinValue(values, "context.run.id", dagRunID)
 	addDAGRunBuiltinValue(values, "context.attempt.started_at", options.RunStartedAt)
 	addDAGRunBuiltinValue(values, "context.run.scheduled_at", options.ScheduleTime)
+	addDAGRunBuiltinValue(values, "context.run.interval_start", options.IntervalStart)
+	addDAGRunBuiltinValue(values, "context.run.interval_end", options.ScheduleTime)
+	addDAGRunBuiltinValue(values, "context.run.next_scheduled_at", options.NextScheduledAt)
+	addDAGRunBuiltinValue(values, "context.run.timezone", options.ScheduleTimezone)
 	if rootDAGRunContextAvailable(options.RootDAGRun, dag, dagRunID) {
 		addDAGRunBuiltinValue(values, "context.run.root_name", options.RootDAGRun.Name)
 		addDAGRunBuiltinValue(values, "context.run.root_id", options.RootDAGRun.ID)

@@ -339,10 +339,15 @@ func TestStopStartup(t *testing.T) {
 				yaml := fmt.Sprintf("max_clean_up_time_sec: 1\nsteps:\n  - script: %q\nhandler_on:\n  init:\n    script: %q\n  abort:\n    script: %q\n  exit:\n    script: %q\n", script, script, script, script)
 				barrier := &startupBarrier{started: make(chan struct{}), release: make(chan struct{}), returned: make(chan struct{})}
 				opts := agent.Options{Dry: phase == "Dry"}
+				// blocksInProvider is whether the phase blocks inside a provider
+				// that ignores cancellation.
+				blocksInProvider := false
 				if phase == "Secrets" {
+					blocksInProvider = true
 					yaml += "secrets:\n  - name: TOKEN\n    ref: prod/token\n"
 					opts.SecretReferenceResolver = startupSecretResolver{barrier: barrier}
 				} else if phase == "Profile" || phase == "LatePanic" {
+					blocksInProvider = true
 					opts.ProfileName = "initial-profile"
 					resolver := startupProfileResolver{barrier: barrier}
 					if phase == "LatePanic" {
@@ -382,7 +387,17 @@ func TestStopStartup(t *testing.T) {
 					waitForCancel(t, barrier.started, agentRunStartTimeout())
 					go dagAgent.Signal(th.Context, signal)
 				}
-				waitForCancel(t, done, 2*time.Second)
+				// Aborting startup only records the aborted attempt; no cleanup
+				// budget applies, so the run is bounded by the platform completion
+				// timeout and must return while the provider is still blocked.
+				waitForCancel(t, done, agentRunCompletionTimeout())
+				if blocksInProvider {
+					select {
+					case <-barrier.returned:
+						t.Fatal("startup termination waited for the provider")
+					default:
+					}
+				}
 				require.NoError(t, runErr)
 				if opts.Dry {
 					dag.AssertDAGRunCount(t, 0)
@@ -589,15 +604,21 @@ func pwdCommand() string {
 }
 
 type statusContextObserver struct {
-	mu                          sync.Mutex
-	runningStatusWritesObserved chan struct{}
-	expectedDone                <-chan struct{}
-	runningNodeWrites           int
-	invalidContext              bool
+	mu sync.Mutex
+	// stepStarted closes on the first write with a running node, and
+	// snapshotWritten on the second.
+	stepStarted       chan struct{}
+	snapshotWritten   chan struct{}
+	expectedDone      <-chan struct{}
+	runningNodeWrites int
+	invalidContext    bool
 }
 
 func newStatusContextObserver() *statusContextObserver {
-	return &statusContextObserver{runningStatusWritesObserved: make(chan struct{})}
+	return &statusContextObserver{
+		stepStarted:     make(chan struct{}),
+		snapshotWritten: make(chan struct{}),
+	}
 }
 
 func (o *statusContextObserver) observe(ctx context.Context, status ir.DAGRunStatus) {
@@ -619,9 +640,11 @@ func (o *statusContextObserver) observe(ctx context.Context, status ir.DAGRunSta
 			continue
 		}
 		o.runningNodeWrites++
-		if o.runningNodeWrites == 2 {
-			// Two running-node writes confirm that progress and delayed snapshots both occurred.
-			close(o.runningStatusWritesObserved)
+		switch o.runningNodeWrites {
+		case 1:
+			close(o.stepStarted)
+		case 2:
+			close(o.snapshotWritten)
 		}
 		return
 	}
@@ -745,6 +768,8 @@ func TestAgent_Run(t *testing.T) {
 			RunStateStore:       stateStore,
 			SocketServerFactory: fakeSocketServerFactory(nil),
 		}))
+		snapshot := make(chan time.Time)
+		agent.SetRunningStatusSnapshotForTest(dagAgent.Agent, snapshot)
 
 		runDone := make(chan error, 1)
 		go func() {
@@ -752,7 +777,15 @@ func TestAgent_Run(t *testing.T) {
 		}()
 
 		select {
-		case <-observer.runningStatusWritesObserved:
+		case <-observer.stepStarted:
+		case <-time.After(agentRunStartTimeout()):
+			require.FailNow(t, "timed out waiting for the step to start")
+		}
+		// The snapshot fires only once the step runs, so it records a running
+		// node however long the runner takes to start the step.
+		close(snapshot)
+		select {
+		case <-observer.snapshotWritten:
 		case <-time.After(agentRunStartTimeout()):
 			require.FailNow(t, "timed out waiting for delayed running-status write")
 		}
@@ -1391,6 +1424,31 @@ steps:
 		dagRunStatus := dagAgent.Status(th.Context)
 		require.Equal(t, ir.Succeeded.String(), dagRunStatus.Status.String())
 	})
+
+	t.Run("WorkingDirWithParamReference", func(t *testing.T) {
+		th := test.Setup(t)
+		workDir := t.TempDir()
+		launchDir := t.TempDir()
+		origWD, err := os.Getwd()
+		require.NoError(t, err)
+		require.NoError(t, os.Chdir(launchDir))
+		t.Cleanup(func() {
+			_ = os.Chdir(origWD)
+		})
+
+		dag := th.DAG(t, `working_dir: ${params.workspace}
+params:
+  workspace: `+workDir+`
+steps:
+  - name: check-pwd
+    run: `+pwdCommand()+`
+`)
+		dagAgent := dag.Agent()
+		dagAgent.RunSuccess(t)
+
+		// The run must not create a directory named after the reference.
+		require.NoDirExists(t, filepath.Join(launchDir, "${params.workspace}"))
+	})
 }
 
 func TestAgent_DryRun(t *testing.T) {
@@ -1755,7 +1813,7 @@ steps:
 	err := dagAgent.Run(th.Context)
 
 	require.ErrorIs(t, err, bindErr)
-	require.Equal(t, sock.Addr("child-dag", childRunID), socketAddr)
+	require.Equal(t, th.DAGRunMgr.SocketAddr(ir.NewDAGRunRef("child-dag", childRunID)), socketAddr)
 }
 
 func TestAgentUsesProvidedWorkDir(t *testing.T) {
@@ -1987,6 +2045,39 @@ steps:
 	require.Contains(t, outputs["response"], "*******", "masked placeholder expected")
 }
 
+// A relative file secret is searched in the DAG working_dir first, including
+// when working_dir is written with a value reference such as ${params.*}.
+func TestAgent_FileSecretWorkingDirParamReference(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fixture uses POSIX shell commands")
+	}
+	th := test.Setup(t)
+
+	checkoutDir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(checkoutDir, "token.txt"), []byte("from-checkout"), 0o600))
+
+	launchDir := t.TempDir()
+	origWD, err := os.Getwd()
+	require.NoError(t, err)
+	require.NoError(t, os.Chdir(launchDir))
+	t.Cleanup(func() {
+		_ = os.Chdir(origWD)
+	})
+
+	dag := th.DAG(t, `working_dir: ${params.workspace}
+params:
+  workspace: `+checkoutDir+`
+secrets:
+  - name: TOKEN
+    provider: file
+    key: token.txt
+steps:
+  - name: check
+    run: test "$TOKEN" = from-checkout
+`)
+	dag.Agent().RunSuccess(t)
+}
+
 // A later step of the same run reads a published output with the secret
 // intact, while stored run status keeps only the mask.
 func TestAgent_StepOutputSecretMasking(t *testing.T) {
@@ -2025,6 +2116,52 @@ steps:
 	statusJSON, err := json.Marshal(latest)
 	require.NoError(t, err)
 	require.NotContains(t, string(statusJSON), secretValue)
+}
+
+// A precondition that compares a secret quotes the resolved value in its
+// error, while stored run status keeps only the mask.
+func TestAgent_PreconditionSecretMasking(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name string
+		yaml string
+	}{
+		{"DAG", `preconditions:
+  - condition: "${API_TOKEN}"
+    expected: "nope"
+steps:
+  - run: echo gated
+`},
+		{"Step", `steps:
+  - name: gated
+    preconditions:
+      - condition: "${API_TOKEN}"
+        expected: "nope"
+    run: echo gated
+`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			th := test.Setup(t)
+
+			secretValue := "precondition-secret-8c1d"
+			secretFile := th.TempFile(t, "secret.txt", []byte(secretValue))
+			dag := th.DAG(t, `secrets:
+  - name: API_TOKEN
+    provider: file
+    key: `+secretFile+"\n"+tc.yaml)
+			require.NoError(t, dag.Agent().Run(th.Context))
+
+			latest, err := th.DAGRunMgr.GetLatestStatus(th.Context, dag.DAG)
+			require.NoError(t, err)
+			statusJSON, err := json.Marshal(latest)
+			require.NoError(t, err)
+			require.Contains(t, string(statusJSON), `expected \"nope\"`)
+			require.NotContains(t, string(statusJSON), secretValue)
+		})
+	}
 }
 
 func TestAgent_RegistryRefSecretResolution(t *testing.T) {
@@ -2133,6 +2270,22 @@ steps:
 	require.NoError(t, err)
 	require.NotContains(t, string(latestStatusJSON), "managed-secret")
 	require.Contains(t, string(latestStatusJSON), "*******")
+}
+
+// A run records the digest of the YAML it runs.
+func TestAgent_RecordsDefinitionDigest(t *testing.T) {
+	t.Parallel()
+	th := test.Setup(t)
+	dag := th.DAG(t, `
+steps:
+  - run: echo hi`)
+
+	dagAgent := dag.Agent()
+	dagAgent.RunSuccess(t)
+
+	digest := dagAgent.Status(th.Context).DefinitionDigest
+	require.NotEmpty(t, digest)
+	require.Equal(t, ir.DefinitionDigest(dag.YamlData), digest)
 }
 
 func TestAgent_RuntimeConfigVarsUseRuntimeProfilePrecedence(t *testing.T) {
@@ -2266,6 +2419,72 @@ steps:
 	require.NoError(t, err)
 	require.NotContains(t, string(statusJSON), "workspace-default-secret")
 	require.Contains(t, string(statusJSON), "*******")
+}
+
+// The env secret provider reads runtime profile entries, both inherited
+// defaults and the selected profile, as steps do.
+func TestAgent_EnvSecretReadsRuntimeProfile(t *testing.T) {
+	t.Parallel()
+	th := test.Setup(t)
+
+	backend := testutil.NewMemoryBackend()
+	enc, err := crypto.NewEncryptor("test-key")
+	require.NoError(t, err)
+	secretStore, err := store.NewSecretStore(backend.Collection("secrets"), enc)
+	require.NoError(t, err)
+	profileStore, err := store.NewProfileStore(backend.Collection("profiles"))
+	require.NoError(t, err)
+
+	now := time.Now().UTC()
+	globalRef := profilepkg.GlobalInheritedRef()
+	globalDefaults, err := profilepkg.NewInherited(globalRef, profilepkg.InheritedCreateInput{
+		CreatedBy: "alice",
+	}, now)
+	require.NoError(t, err)
+	token, err := secretpkg.New(secretpkg.CreateInput{
+		Ref:          globalRef.SecretRef("TEST_KEY"),
+		ProviderType: secretpkg.ProviderDaguManaged,
+		CreatedBy:    "alice",
+	}, now)
+	require.NoError(t, err)
+	require.NoError(t, secretStore.Create(context.Background(), token, &secretpkg.WriteValueInput{
+		Value:     "global-secret",
+		CreatedBy: "alice",
+		CreatedAt: now,
+	}))
+	require.NoError(t, globalDefaults.SetSecret("TEST_KEY", token.ID, "alice", now))
+	require.NoError(t, profileStore.Create(context.Background(), globalDefaults))
+
+	selected, err := profilepkg.New(profilepkg.CreateInput{
+		Name:      "prod",
+		CreatedBy: "alice",
+	}, now)
+	require.NoError(t, err)
+	require.NoError(t, selected.SetVariable("REGION", "eu", "alice", now))
+	require.NoError(t, profileStore.Create(context.Background(), selected))
+
+	dag := th.DAG(t, `
+secrets:
+  - name: TOKEN
+    provider: env
+    key: TEST_KEY
+  - name: SECRET_REGION
+    provider: env
+    key: REGION
+steps:
+  - name: step1
+    run: test "$TOKEN|$SECRET_REGION" = "global-secret|eu" && echo ok
+    output: RESPONSE`)
+
+	dagAgent := dag.Agent(test.WithAgentOptions(agent.Options{
+		ProfileStore: profileStore,
+		SecretStore:  secretStore,
+		ProfileName:  "prod",
+	}))
+	dagAgent.RunSuccess(t)
+
+	outputs := dag.ReadOutputs(t)
+	require.Equal(t, "ok", outputs["response"])
 }
 
 func TestAgent_SubDAGRunVisibleWhileRunning(t *testing.T) {

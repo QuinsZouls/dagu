@@ -9,6 +9,7 @@ import (
 	"image/draw"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/dagucloud/dagu/v2/internal/computerhost"
 	"github.com/dagucloud/dagu/v2/internal/desktop"
@@ -73,6 +74,8 @@ func TestReplayComparesOnlyTheWindow(t *testing.T) {
 	assert.Equal(t, &computeruse.Point{X: 50, Y: 60}, entry.Turns[0].Actions[0].Action.Point, "relative to the window")
 	assert.Equal(t, entry.Turns[0].Window, entry.FinalWindow)
 
+	// A later run replays it, which works in no app yet either.
+	run.runID = "run-2"
 	run.backend.script(desk(9, reportWindow.Bounds))
 	replayed := run.execute(steps, nil)
 	require.NoError(t, replayed.err, "no session is left, so a model call would fail")
@@ -90,6 +93,7 @@ func TestReplayFollowsAMovedWindow(t *testing.T) {
 	run.sessions = []*scriptedSession{{turns: []*computeruse.Turn{actions(clickAt(150, 160)), done("Opened")}}}
 	require.NoError(t, run.execute(steps, nil).err)
 
+	run.runID = "run-2"
 	run.placeWindow(reportWindow.Bounds.Add(image.Pt(120, 80)))
 	run.backend.events = nil
 	replayed := run.execute(steps, nil)
@@ -108,6 +112,7 @@ func TestReplayMissesAResizedWindow(t *testing.T) {
 	run.sessions = []*scriptedSession{{turns: []*computeruse.Turn{actions(clickAt(150, 160)), done("Opened")}}}
 	require.NoError(t, run.execute(steps, nil).err)
 
+	run.runID = "run-2"
 	run.placeWindow(image.Rect(100, 100, 500, 350))
 	run.sessions = []*scriptedSession{{turns: []*computeruse.Turn{actions(clickAt(150, 160)), done("Opened")}}}
 	healed := run.execute(steps, nil)
@@ -161,6 +166,135 @@ func TestActionsRunDespiteChangesOutsideTheWindow(t *testing.T) {
 
 // The front window is maximized before the step looks at it, once, and
 // only when the step allows it and the window is one the step operates.
+// A when on the step's data is decided before the front window is fitted:
+// an act it skips leaves the window as it is, and one it runs is fitted as
+// any other.
+func TestWhenOnDataDecidesBeforeTheWindowIsFitted(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name      string
+		open      string
+		maximized int
+	}{
+		{"skipped", "no", 0},
+		{"run", "yes", 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			run := windowRun(t, reportWindow.Bounds)
+			run.sessions = []*scriptedSession{{turns: []*computeruse.Turn{actions(clickAt(150, 160)), done("Opened")}}}
+			steps := `{"variables": {"open": "` + tc.open + `"}, "do": [{"act": "Open the report", "when": {"value": "%open%", "equals": "yes"}}]}`
+			require.NoError(t, run.execute(steps, nil).err)
+			assert.Len(t, run.backend.maximizedWindows(), tc.maximized)
+		})
+	}
+}
+
+// A launch returns before the application it opens comes to the front, so
+// the operation after it waits for that application rather than fit the
+// window a person had in front.
+func TestFitsTheLaunchedApplication(t *testing.T) {
+	t.Parallel()
+
+	terminal := desktop.WindowID{Handle: 3, Title: "zsh", App: "Terminal", Bounds: image.Rect(0, 0, 400, 300)}
+	for _, tc := range []struct {
+		name, launch string
+		// front is the window in front as the launch begins.
+		front desktop.WindowID
+	}{
+		{"an app by name", `{"command": "open", "args": ["-a", "Report"]}`, terminal},
+		{"a program", `"C:\\Apps\\report.exe"`, terminal},
+		{"an app already in front", `{"command": "open", "args": ["-a", "Report"]}`, reportWindow},
+		{"an app by its path already in front", `{"command": "open", "args": ["-a", "/Applications/Report.app"]}`, reportWindow},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			run := windowRun(t, reportWindow.Bounds)
+			run.backend.focusOn(tc.front)
+			run.onLaunch = func() {
+				go func() {
+					time.Sleep(200 * time.Millisecond)
+					run.backend.focusOn(reportWindow)
+				}()
+			}
+			execution := run.execute(`{"ai": "never", "do": [{"launch": `+tc.launch+`}, {"screenshot": "opened"}]}`, nil)
+			require.NoError(t, execution.err)
+			require.Len(t, run.backend.maximizedWindows(), 1)
+			assert.Equal(t, reportWindow.Handle, run.backend.maximizedWindows()[0].Handle, "the launched application's window, not the terminal")
+			assert.NotContains(t, execution.stderr.String(), "came to the front", "no wait runs out")
+		})
+	}
+}
+
+// The app a launch opened is the one the step works in: when a person
+// brings another app forward before the next click, the launched app comes
+// back once they stop. Another app that took the front before the launched
+// one is not the step's, and never comes back.
+func TestALaunchedAppComesBackAfterAPerson(t *testing.T) {
+	t.Parallel()
+
+	form := expenseWindow()
+	expense := desktop.WindowID{Handle: 2, Title: form.Name, App: "expense"}
+	notes := desktop.WindowID{Handle: 1, Title: "メモ", App: "notes"}
+	call := desktop.WindowID{Handle: 3, Title: "着信", App: "FaceTime"}
+	for _, tc := range []struct {
+		name string
+		// first is the window that comes forward after the launch.
+		first desktop.WindowID
+		// raised is the window brought back, if any.
+		raised []uint64
+	}{
+		{"the launched app", expense, []uint64{expense.Handle}},
+		{"another app first", call, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			run := elementRun(t)
+			run.backend.windows = []desktop.WindowID{notes, expense, call}
+			run.backend.focusOn(notes)
+			run.elements.asApp(notes.App)
+			run.elements.retitle(notes.Title)
+			run.elements.arriveAfter(0, []desktop.Element{})
+			run.onLaunch = func() {
+				// A window comes forward for a moment; then a person brings
+				// their notes back in front.
+				run.backend.mu.Lock()
+				run.backend.focusNext = []desktop.WindowID{tc.first}
+				run.backend.mu.Unlock()
+				run.backend.personUses()
+			}
+			run.backend.onRaise = func(w desktop.WindowID) {
+				if w.Handle == expense.Handle {
+					run.elements.asApp(expense.App)
+					run.elements.retitle(expense.Title)
+					run.elements.arriveAfter(0, expenseElements())
+				}
+			}
+			execution := run.execute(`{"ai": "never", "idle": "100ms", "maximize": false, "do": [{"launch": "C:\\Apps\\expense.exe"},
+				{"act": {"instruction": "Save", "recorded": {"windows": [{"click": {"role": "button", "id": "saveButton"}}]}}}]}`, nil)
+			var raised []uint64
+			for _, w := range run.backend.raised {
+				raised = append(raised, w.Handle)
+			}
+			assert.Equal(t, tc.raised, raised)
+			if tc.raised != nil {
+				require.NoError(t, execution.err, "the launched app came back")
+			}
+		})
+	}
+}
+
+// A launch waits no longer than its own timeout for what it opened.
+func TestALaunchWaitsNoLongerThanItsTimeout(t *testing.T) {
+	t.Parallel()
+
+	run := windowRun(t, reportWindow.Bounds)
+	execution := run.execute(`{"ai": "never", "maximize": false, "do": [{"launch": {"command": "open", "args": ["-a", "Ledger"]}, "timeout": "200ms"}]}`, nil)
+	require.NoError(t, execution.err)
+	assert.Contains(t, execution.stderr.String(), "nothing it opened came to the front within 200ms")
+}
+
 func TestMaximizesTheFrontWindow(t *testing.T) {
 	t.Parallel()
 
@@ -255,8 +389,8 @@ func TestModelElementInAProtectedWindowIsRefused(t *testing.T) {
 
 	run := newTestRun(t)
 	run.elements = newFakeElements()
-	run.backend.app = "Kitewell"
-	run.protectApps = []string{"kitewell"}
+	run.backend.app = "Runbook"
+	run.protectApps = []string{"runbook"}
 	session := &scriptedSession{turns: []*computeruse.Turn{
 		actions(computeruse.Action{CallID: "x", Kind: computeruse.KindClick, ElementID: "e1"}),
 		done("Could not save"),
@@ -268,6 +402,27 @@ func TestModelElementInAProtectedWindowIsRefused(t *testing.T) {
 	require.Len(t, session.observations, 2)
 	require.Len(t, session.observations[1].Results, 1)
 	assert.Contains(t, session.observations[1].Results[0].Error, "belongs to the application that runs this step")
+}
+
+// A window whose title is protected, such as the automation's own page in a
+// browser a person also uses, is never operated: a click the model aims
+// there is refused, and the model is told why.
+func TestModelClickOnAProtectedTitleIsRefused(t *testing.T) {
+	t.Parallel()
+
+	page := desktop.WindowID{Handle: 4, Title: "Batches · Runbook", PID: 31, App: "Google Chrome", Bounds: image.Rect(0, 0, 400, 200)}
+	run := newTestRun(t)
+	run.backend.windows = []desktop.WindowID{page}
+	run.backend.under = page
+	run.protectTitles = []string{"· Runbook"}
+	session := &scriptedSession{turns: []*computeruse.Turn{actions(clickAt(10, 10)), done("Could not run")}}
+	run.sessions = []*scriptedSession{session}
+	require.NoError(t, run.execute(`{"idle": "0", "do": [{"act": "Run the sheet"}]}`, nil).err)
+
+	assert.Empty(t, run.backend.inputs(), "the click does not reach the page")
+	require.Len(t, session.observations, 2)
+	require.Len(t, session.observations[1].Results, 1)
+	assert.Contains(t, session.observations[1].Results[0].Error, `Google Chrome "Batches · Runbook" is a page of the application that runs this step`)
 }
 
 // A replay never has an element in a window the step never operates act by
@@ -298,12 +453,12 @@ func TestDirectReplayRechecksTheWindowBeforeEachTry(t *testing.T) {
 	run.sessions = []*scriptedSession{{turns: []*computeruse.Turn{actions(clickAt(235, 194)), done("Saved")}}}
 	require.NoError(t, run.execute(steps, nil).err)
 
-	run.protectApps = []string{"Kitewell"}
+	run.protectApps = []string{"Runbook"}
 	run.elements.failPattern("saveButton", desktop.ErrDisabled)
 	// The first try finds the button disabled; by the next, the protected
 	// window is in front and the button is enabled.
 	run.elements.onRefuse = func(desktop.Element, desktop.Pattern, error) {
-		run.backend.focusOn(desktop.WindowID{Handle: 9, Title: "Kitewell", PID: 77, App: "Kitewell"})
+		run.backend.focusOn(desktop.WindowID{Handle: 9, Title: "Runbook", PID: 77, App: "Runbook"})
 		run.elements.mu.Lock()
 		delete(run.elements.applyErr, "saveButton")
 		run.elements.mu.Unlock()

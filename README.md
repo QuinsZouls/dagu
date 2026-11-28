@@ -117,10 +117,21 @@ brew install dagu
 npm install -g --ignore-scripts=false @dagucloud/dagu
 ```
 
+**Windows (installer):**
+
+Download and run [dagu-windows-amd64-setup.exe](https://github.com/dagucloud/dagu/releases/latest/download/dagu-windows-amd64-setup.exe).
+
 **Windows (PowerShell):**
 
 ```powershell
 irm https://raw.githubusercontent.com/dagucloud/dagu/main/scripts/installer.ps1 | iex
+```
+
+**Windows (Scoop):**
+
+```powershell
+scoop bucket add dagu https://github.com/dagucloud/scoop-bucket
+scoop install dagu
 ```
 
 **Docker:**
@@ -144,7 +155,7 @@ helm install dagu dagu/dagu --set persistence.storageClass=<your-rwx-storage-cla
 
 > Replace `<your-rwx-storage-class>` with a StorageClass that supports `ReadWriteMany`. See [charts/dagu/README.md](./charts/dagu/README.md) for chart configuration.
 
-The script installers run a guided wizard that can add Dagu to your PATH, set it up as a background service, and create the initial admin account. Homebrew, npm, Docker, and Helm install without the wizard. See the [Installation documentation](https://docs.dagu.sh/getting-started/installation/) for all options.
+The script installers run a guided wizard that can add Dagu to your PATH, set it up as a background service, and create the initial admin account. The Windows installer can add Dagu to your PATH and run it as a Windows service. Homebrew, npm, Scoop, Docker, and Helm install without a wizard. See the [Installation documentation](https://docs.dagu.sh/getting-started/installation/) for all options.
 
 ### Create and run a workflow
 
@@ -170,9 +181,9 @@ From that folder, run:
 dagu start-all --dags .
 ```
 
-Open http://localhost:8080. On first launch, create the admin account unless the installer wizard already created one.
+Open http://localhost:8080. On first launch, create the admin account unless a script installer already created one.
 
-If a script installer set Dagu up as a background service, it is already running on port 8080, so add workflows from the UI or put `hello.yaml` in the DAGs directory the installer printed.
+If an installer set Dagu up as a background service, it is already running (on port 8080 by default), so add workflows from the UI or put `hello.yaml` in its DAGs directory: the one the script installer printed, or `C:\ProgramData\Dagu\dags` for the Windows installer.
 
 ## How You Run Dagu
 
@@ -324,7 +335,7 @@ steps:
 ```
 
 <div align="center">
-  <img src="./assets/images/ui-params.webp" width="720" alt="Generated parameter input form in the Dagu Web UI">
+  <img src="./assets/images/ui-params.png" width="720" alt="Generated parameter input form in the Dagu Web UI">
 </div>
 
 ## Workflow Examples
@@ -599,8 +610,10 @@ Dagu includes built-in actions that run within the Dagu process or on the select
 | `ssh.run` | Remote command execution over SSH |
 | `sftp.upload` / `sftp.download` | File transfer over SFTP |
 | `http.request` | HTTP requests with headers, auth, and request bodies |
+| `mcp.call` | Call a tool on a remote MCP server over Streamable HTTP |
+| `a2a.send` / `a2a.get_task` | Delegate a task to a remote A2A agent and read its state and artifacts |
 | `chat.completion` | Run an LLM chat completion step |
-| `harness.run` | Run external coding-agent CLIs such as Claude Code, Codex, Gemini CLI, Cursor, and DeepSeek Harness |
+| `harness.run` | Run external coding-agent CLIs such as Claude Code, Codex, Gemini CLI, Cursor, and DeepSeek Harness, or [managed OpenCode sessions](./skills/dagu/references/harnesses.md#managed-opencode-sessions) |
 | `browser.extract` / `browser.run` | Automate websites in a local Chrome with natural-language actions, structured extraction, and human input |
 | `computer.extract` / `computer.run` | Automate desktop applications on macOS and Windows workers with natural-language tasks, screen extraction, and human input |
 | `postgres.query` / `postgres.import` | PostgreSQL queries and imports |
@@ -884,6 +897,8 @@ ip_access:
 Forwarded addresses are used only when the direct peer matches
 `trusted_proxies`. The proxy must remove client-supplied forwarding headers and
 set or append the verified client address. Keep trusted proxy ranges narrow.
+Proxy authentication (`auth.proxy`) accepts identity headers only from
+`trusted_proxies`, or only from loopback peers when the list is empty.
 
 ### Paths
 
@@ -893,6 +908,7 @@ set or append the verified client address. Keep trusted proxy ranges narrow.
 | `DAGU_DAGS_DIR` | `~/.config/dagu/dags` | DAG definitions directory |
 | `DAGU_DAG_DISCOVERY_RECURSIVE` | `false` | Discover DAGs in subdirectories |
 | `DAGU_DAG_DISCOVERY_SYMLINKS` | `false` | Include recursive file symlinks and allow external targets |
+| `DAGU_DAG_DISCOVERY_SKIP_DIRECTORIES` | - | Comma-separated directories directly under the DAGs directory that recursive discovery skips |
 | `DAGU_LOG_DIR` | `~/.local/share/dagu/logs` | Log files |
 | `DAGU_DATA_DIR` | `~/.local/share/dagu/data` | Application state |
 | `DAGU_SUSPEND_FLAGS_DIR` | `{DAGU_DATA_DIR}/suspend` | DAG suspension flags |
@@ -942,7 +958,7 @@ dag_discovery:
   recursive: true
 ```
 
-It scans `paths.dags_dir`, excluding `workspaces/`, dot-directories, and symlinks. File stems and effective DAG names must each be unique, using case-sensitive comparison; conflicting files are excluded until the conflict is resolved. `paths.alt_dags_dir` remains lookup-only.
+It scans `paths.dags_dir`, excluding `workspaces/`, `skills/`, dot-directories, and symlinks. `skills/` at the root is reserved for skill folders, so DAG files in it are not listed or scheduled; on a file system that ignores case, such as the default on macOS and Windows, a root `Skills/` is excluded too. File stems and effective DAG names must each be unique, using case-sensitive comparison; conflicting files are excluded until the conflict is resolved. `paths.alt_dags_dir` remains lookup-only.
 
 Set `dag_discovery.symlinks: true` (or
 `DAGU_DAG_DISCOVERY_SYMLINKS=true`) to include YAML file symlinks in recursive
@@ -952,6 +968,18 @@ can be viewed, scheduled, and run, but cannot be updated, deleted, or renamed
 through Dagu. Without the opt-in, top-level YAML file symlinks whose targets
 remain inside `paths.dags_dir` continue to work. A symlink configured as
 `paths.dags_dir` itself is also supported.
+
+Set `dag_discovery.skip_directories` to keep directories directly under
+`paths.dags_dir` out of recursive discovery, such as a tree of child DAGs or
+build output. Their DAGs are not listed, scheduled, or watched, but a parent
+DAG can still run one by path. Entries are case-sensitive directory names, so
+`jobs` skips `jobs/` but not `team/jobs/`.
+
+```yaml
+dag_discovery:
+  recursive: true
+  skip_directories: [jobs, build]
+```
 
 ### Authentication
 
@@ -966,6 +994,8 @@ remain inside `paths.dags_dir` continue to work. A symlink configured as
 | `DAGU_AUTH_BUILTIN_INITIAL_ADMIN_PASSWORD` | - | Password for the auto-provisioned admin (minimum 8 characters) |
 
 OIDC variables: `DAGU_AUTH_OIDC_CLIENT_ID`, `DAGU_AUTH_OIDC_CLIENT_SECRET`, `DAGU_AUTH_OIDC_ISSUER`, `DAGU_AUTH_OIDC_SCOPES`, `DAGU_AUTH_OIDC_WHITELIST`, `DAGU_AUTH_OIDC_AUTO_SIGNUP`, `DAGU_AUTH_OIDC_DEFAULT_ROLE`, `DAGU_AUTH_OIDC_ALLOWED_DOMAINS`.
+
+The auth, remote node, Git sync and Vault secrets can also be read from files, such as mounted Kubernetes or Docker secrets. Each of those secret keys has a `_file` key, and each of those secret variables a `_FILE` variable, that names the file: `DAGU_AUTH_BASIC_PASSWORD_FILE`, `DAGU_AUTH_TOKEN_SECRET_FILE`, `DAGU_AUTH_BUILTIN_INITIAL_ADMIN_PASSWORD_FILE`, `DAGU_AUTH_OIDC_CLIENT_SECRET_FILE`, `DAGU_GITSYNC_AUTH_TOKEN_FILE`, `DAGU_GITSYNC_AUTH_SSH_PASSPHRASE_FILE`, and `DAGU_SECRETS_VAULT_TOKEN_FILE`; `remote_nodes` entries take `basic_auth_password_file` and `auth_token_file`. Dagu reads the file at startup, not when it uses the secret, and removes the trailing line ends. Setting a non-empty secret and its `_file` form together, or naming a file that cannot be read or is empty, stops the startup. `tunnel.tailscale.auth_key` has no `_file` form.
 
 ### Scheduler
 
@@ -988,7 +1018,7 @@ OIDC variables: `DAGU_AUTH_OIDC_CLIENT_ID`, `DAGU_AUTH_OIDC_CLIENT_SECRET`, `DAG
 | `DAGU_WORKER_MAX_ACTIVE_RUNS` | `100` | Max concurrent runs per worker |
 | `DAGU_WORKER_HEALTH_PORT` | `8092` | Worker health check port |
 | `DAGU_WORKER_SHUTDOWN_TIMEOUT` | `60s` | How long a worker stopping on `SIGINT`/`SIGTERM` drains running DAG runs before it cancels them (`0` waits without a bound). Set the supervisor's stop timeout at least `15s` above it: systemd `TimeoutStopSec` defaults to `90s`, `docker stop` to `10s`, Kubernetes `terminationGracePeriodSeconds` to `30s` |
-| `DAGU_WORKER_LABELS` | - | Worker labels (`key=value,key=value`); `os` and `arch` are built in and cannot be overridden |
+| `DAGU_WORKER_LABELS` | - | Worker labels (`key=value,key=value`), lowercased; a worker with an invalid label does not start. `os` and `arch` are built in and cannot be overridden |
 | `DAGU_COORDINATOR_ADVERTISE` | auto-detected hostname | Address advertised in the service registry |
 | `DAGU_WORKER_COORDINATORS` | - | Coordinator addresses required by `dagu worker` (`host:port,...`) |
 
@@ -999,12 +1029,12 @@ OIDC variables: `DAGU_AUTH_OIDC_CLIENT_ID`, `DAGU_AUTH_OIDC_CLIENT_SECRET`, `DAG
 | `DAGU_PEER_CERT_FILE` | - | Peer TLS certificate |
 | `DAGU_PEER_KEY_FILE` | - | Peer TLS private key |
 | `DAGU_PEER_CLIENT_CA_FILE` | - | CA for client verification |
-| `DAGU_PEER_INSECURE` | `true` | Use h2c instead of TLS |
+| `DAGU_PEER_INSECURE` | Unset | Calls to a coordinator: `true` h2c; `false` TLS only; unset built-in TLS when its CA is known, else h2c |
 | `DAGU_PEER_SKIP_TLS_VERIFY` | - | Skip TLS certificate verification |
 
 ### Git Sync
 
-Git Sync copies Git-tracked supporting files into the DAGs directory. Workflow and Wiki files retain their existing handling; supporting file IDs include their extension and preserve the executable bit. On Windows, Git Sync retains the repository mode when publishing because local execute-bit changes cannot be detected.
+Git Sync copies Git-tracked supporting files into the DAGs directory. Workflow and Wiki files retain their existing handling, and each `calendars/<name>.yaml` file syncs with `paths.calendars_dir` as a calendar, including one synced as a DAG before (deeper paths and other extensions keep their handling); supporting file IDs include their extension and preserve the executable bit. On Windows, Git Sync retains the repository mode when publishing because local execute-bit changes cannot be detected.
 
 | Variable | Default | Description |
 |----------|---------|-------------|
@@ -1062,7 +1092,7 @@ The embedded API is experimental and may change. See the [embedded API documenta
 
 - [Discord](https://discord.gg/gpahPUjGRk): Questions and discussion
 - [GitHub Issues](https://github.com/dagucloud/dagu/issues): Bug reports and feature requests
-- [Bluesky](https://bsky.app/profile/dagu-sh.bsky.social)
+- [X](https://x.com/dagucockpit)
 
 ## Development
 

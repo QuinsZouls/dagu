@@ -218,7 +218,7 @@ export default function HomePage(): React.ReactElement {
               description: t('home.administrationDescription'),
             },
             {
-              to: '/remote-nodes',
+              to: '/settings#remote-nodes',
               label: t('navigation.remoteNodes'),
               description: t('home.remoteNodesDescription'),
             },

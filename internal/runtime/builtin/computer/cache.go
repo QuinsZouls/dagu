@@ -4,6 +4,7 @@
 package computer
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -36,10 +37,13 @@ const (
 // has none, still replays on the whole display as it was recorded; an older
 // recording is ignored once and replaced. An engine that knows only version
 // 2 ignores a version 3 recording rather than click at the window's own
-// positions as if they were the display's.
+// positions as if they were the display's. Version 5 notes what an act
+// assumed (see recording.Assumed); an older one notes nothing, so which
+// variables it never uses is not known without its instruction.
 const (
-	recordingVersion       = 3
+	recordingVersion       = 5
 	oldestRecordingVersion = 2
+	assumingVersion        = 5
 )
 
 // replayable reports a recording version this engine replays.
@@ -61,6 +65,9 @@ type recording struct {
 	// FinalWindow is the window the act ended on, which Final fingerprints
 	// alone; Final covers the whole display when it is nil.
 	FinalWindow *recordedWindow `json:"final_window,omitempty"`
+	// FinalCapture is the kind of capture Final fingerprints; see
+	// recordedTurn.Capture.
+	FinalCapture string `json:"final_capture,omitempty"`
 	// App is the application of the front window when the act ended: the
 	// process image name without its extension, which a replay by elements
 	// matches instead of the title, since a title often shows the
@@ -76,6 +83,10 @@ type recording struct {
 	// the value from, so a later run reads it again with no model. An act
 	// has none; an extract has no turns.
 	Fields []fieldBinding `json:"fields,omitempty"`
+	// Assumed holds the values of the variables the act names that its
+	// actions never use, such as an item its list already showed, so the
+	// recording replays only where they still hold; see unfit.
+	Assumed *agentstep.Assumed `json:"assumed,omitempty"`
 	// System is the system the recording was made on, windows or macos,
 	// which keys its pinned form. SavedAt is when the run that made it ran.
 	System  string    `json:"system,omitempty"`
@@ -115,9 +126,13 @@ type columnBinding struct {
 // are relative to its top left; without one, Screen covers the whole
 // display and positions are display pixels.
 type recordedTurn struct {
-	Screen  desktop.Fingerprint `json:"screen"`
-	Window  *recordedWindow     `json:"window,omitempty"`
-	Actions []recordedAction    `json:"actions"`
+	Screen desktop.Fingerprint `json:"screen"`
+	Window *recordedWindow     `json:"window,omitempty"`
+	// Capture is the kind of capture Screen fingerprints, captureScreen or
+	// captureWindows. A recording made before captures of windows has none
+	// and was made on the whole screen.
+	Capture string           `json:"capture,omitempty"`
+	Actions []recordedAction `json:"actions"`
 	// Confirmed marks a turn the model provider asked a person to confirm.
 	Confirmed bool `json:"confirmed,omitempty"`
 }
@@ -131,6 +146,24 @@ type recordedAction struct {
 	// Element is the element the action landed on or typed into, when the
 	// host could read it.
 	Element *recordedElement `json:"element,omitempty"`
+	// Checked, when set, is the state a click leaves its checkbox in: the
+	// replay clicks only a checkbox in the other state, and confirms the
+	// state after.
+	Checked *bool `json:"checked,omitempty"`
+	// Invoked marks a click the act carried out through the element itself,
+	// which a replay carries out the same way rather than at the element's
+	// centre, where the pointer may not reach what the element's pattern
+	// did.
+	Invoked bool `json:"invoked,omitempty"`
+}
+
+// kindOf is the kind of capture a recording notes, which is the whole
+// screen when it notes none.
+func kindOf(capture string) string {
+	if capture == "" {
+		return captureScreen
+	}
+	return capture
 }
 
 // recordAction records an action in display pixels; its turn's view later
@@ -151,7 +184,7 @@ func targetRadius(rect image.Rectangle) int {
 type replayCache = replaycache.Recordings[recording]
 
 func openReplayCache(computerDir, dagName, stepKey string) *replayCache {
-	return replaycache.Open[recording](replaycache.New(computerDir).Path(dagName, stepKey))
+	return replaycache.OpenStep[recording](replaycache.New(computerDir), dagName, stepKey)
 }
 
 // replayKey identifies an act operation.
@@ -160,13 +193,40 @@ func replayKey(index int, instruction string) string {
 	return hex.EncodeToString(sum[:])
 }
 
+// unusedVariables returns the variables an act's instruction names that its
+// recorded turns never use: no action types or chooses the variable's
+// placeholder, nor finds its element by it.
+func unusedVariables(instruction string, turns []recordedTurn) []string {
+	var texts []string
+	for _, turn := range turns {
+		for _, rec := range turn.Actions {
+			texts = append(texts, rec.Action.Text)
+			if rec.Element != nil {
+				texts = append(texts, selectorTexts(rec.Element.Selector)...)
+			}
+		}
+	}
+	return agentstep.UnusedVariables(instruction, texts)
+}
+
+// unfit names a variable the act's instruction names that the recording
+// never uses and whose value is not the one it was recorded with, or
+// returns "" when the recording fits this run. Such a recording was made
+// where the screen already showed the value, as a field holding its
+// default, so a replay with another value would leave the field wrong.
+func (r *run) unfit(instruction string, entry recording) string {
+	return entry.Assumed.Unmet(unusedVariables(instruction, entry.Turns), r.variables)
+}
+
 // replayOutcome is how far a replay got.
 type replayOutcome struct {
 	// turns counts the recorded turns replayed in full.
 	turns int
 	// actions counts the actions performed, including those of a turn cut
-	// short by a failed action.
+	// short by a failed action, and carried lists the recorded actions that
+	// succeeded, in order, for the model that takes over.
 	actions int
+	carried []recordedAction
 	// complete reports that every turn replayed and the final screen
 	// matched.
 	complete bool
@@ -210,26 +270,39 @@ func (r *run) replay(ctx context.Context, index int, entry recording, budget int
 			outcome.reason = fmt.Sprintf("turn %d of %d needs a person's confirmation", i+1, total)
 			return outcome, nil
 		}
-		if err := r.awaitPerson(ctx); err != nil {
+		byElement := false
+		if elementTurn(turn) {
+			if els == nil {
+				els, _ = r.elementsIfAvailable()
+			}
+			byElement = els != nil
+		}
+		// A turn replayed by its pixels looks at the screen and clicks it,
+		// holding the desktop.
+		if !byElement {
+			app := r.homeApp()
+			if turn.Window != nil {
+				app = cmp.Or(turn.Window.App, app)
+			}
+			if err := r.takeDesktop(ctx, app); err != nil {
+				return outcome, err
+			}
+		}
+		if _, err := r.resumeAfterPerson(ctx, index); err != nil {
 			return outcome, err
 		}
 		if err := r.fit(ctx, index); err != nil {
 			return outcome, err
 		}
-		if elementTurn(turn) {
-			if els == nil {
-				els, _ = r.elementsIfAvailable()
+		if byElement {
+			outcome.elementTurns++
+			reason, err := r.replayByElement(ctx, index, i, total, turn, els, findWithin, direct, &outcome)
+			if err != nil || reason != "" {
+				outcome.reason = reason
+				return outcome, err
 			}
-			if els != nil {
-				outcome.elementTurns++
-				reason, err := r.replayByElement(ctx, index, i, total, turn, els, findWithin, direct, &outcome)
-				if err != nil || reason != "" {
-					outcome.reason = reason
-					return outcome, err
-				}
-				outcome.turns++
-				continue
-			}
+			outcome.turns++
+			continue
 		}
 		outcome.pixelTurns++
 		v, found, err := r.awaitScreen(ctx, index, entry, turn, findWithin)
@@ -237,20 +310,48 @@ func (r *run) replay(ctx context.Context, index int, entry recording, budget int
 			return outcome, err
 		}
 		if !found {
-			outcome.reason = fmt.Sprintf("the screen differs from the recording at turn %d of %d", i+1, total)
-			if turn.Window != nil {
-				outcome.reason = fmt.Sprintf("the window of %s differs from the recording at turn %d of %d", turn.Window.App, i+1, total)
-			}
+			outcome.reason = r.turnDiffers(turn, i, total)
 			return outcome, nil
 		}
-		for _, recorded := range turn.Actions {
+		for j, recorded := range turn.Actions {
+			// A screen an earlier action of the turn brought up is cleared
+			// before the next lands on it; the turn's screen was checked
+			// before its first. A handler may move the turn's window, so the
+			// rest of the turn lands where the window is now.
+			if j > 0 {
+				handled, err := r.clearScreens(ctx, index)
+				if err != nil {
+					return outcome, err
+				}
+				if handled {
+					current, err := r.settleClear(ctx, index)
+					if err != nil {
+						return outcome, err
+					}
+					if v, found = r.turnView(current, entry, turn); !found {
+						outcome.reason = r.turnDiffers(turn, i, total)
+						return outcome, nil
+					}
+				}
+			}
+			// A value the act set through a field has no place on the screen,
+			// and typed blind it could land in any field.
+			if recorded.Invoked && recorded.Action.Kind == computeruse.KindType {
+				outcome.reason = fmt.Sprintf("turn %d of %d set a field's value through its element, which a replay by pixels cannot do", i+1, total)
+				return outcome, nil
+			}
 			action := v.absolute(recorded.Action)
 			logAction(r.timeline, index, "replay by pixels: "+describeAction(action))
 			outcome.actions++
-			if result := r.runAction(ctx, action, identity, nil, computeruse.ImageLimit{}); result.Failed() {
+			result := r.reachAction(ctx, index, action)
+			if !result.Failed() {
+				result = r.runAction(ctx, action, identity, nil, computeruse.ImageLimit{})
+			}
+			if result.Failed() {
 				outcome.reason = fmt.Sprintf("%s failed at turn %d of %d: %s", describeAction(action), i+1, total, result.Error)
 				return outcome, ctx.Err()
 			}
+			outcome.carried = append(outcome.carried, recorded)
 		}
 		outcome.turns++
 	}
@@ -258,23 +359,39 @@ func (r *run) replay(ctx context.Context, index int, entry recording, budget int
 	// has some; any other ends on the recorded final screen, which a
 	// pixel turn needs anyway.
 	if outcome.pixelTurns == 0 && outcome.elementTurns > 0 && len(entry.Landmarks) > 0 && els != nil {
-		reason, err := r.awaitLandmarks(ctx, els, entry, findWithin)
+		reason, err := r.awaitLandmarks(ctx, index, els, entry, findWithin)
 		if err != nil {
 			return outcome, err
 		}
 		outcome.complete, outcome.reason = reason == "", reason
 		return outcome, nil
 	}
-	final, err := r.settle(ctx)
+	// The final screen is compared by its pixels, holding the desktop.
+	if err := r.takeDesktop(ctx, r.homeApp()); err != nil {
+		return outcome, err
+	}
+	final, err := r.settleClear(ctx, index)
 	if err != nil {
 		return outcome, err
 	}
 	v, found := r.finalView(final, entry)
+	found = found && r.shown.kind() == kindOf(entry.FinalCapture)
 	outcome.complete = found && v.fingerprint(final).Distance(entry.Final) <= replayScreenDistance
 	if !outcome.complete {
 		outcome.reason = "the screen after the last turn differs from the recording"
 	}
 	return outcome, nil
+}
+
+// turnDiffers is why a recorded turn's screen, or its window, is not found.
+func (r *run) turnDiffers(turn recordedTurn, i, total int) string {
+	if kind := kindOf(turn.Capture); kind != r.shown.kind() {
+		return fmt.Sprintf("turn %d of %d was recorded on %s, and this run captures %s", i+1, total, describeCapture(kind), describeCapture(r.shown.kind()))
+	}
+	if turn.Window != nil {
+		return fmt.Sprintf("the window of %s differs from the recording at turn %d of %d", turn.Window.App, i+1, total)
+	}
+	return fmt.Sprintf("the screen differs from the recording at turn %d of %d", i+1, total)
 }
 
 // awaitScreen waits for the screen to look like a recorded turn's,
@@ -283,6 +400,15 @@ func (r *run) replay(ctx context.Context, index int, entry recording, budget int
 func (r *run) awaitScreen(ctx context.Context, index int, entry recording, turn recordedTurn, findWithin time.Duration) (view, bool, error) {
 	deadline := time.Now().Add(findWithin)
 	for {
+		// A screen a handler clears may cover the window the turn replays
+		// in; the wait starts over once it is cleared.
+		handled, err := r.handleScreens(ctx, index)
+		if err != nil {
+			return view{}, false, err
+		}
+		if handled {
+			deadline = time.Now().Add(findWithin)
+		}
 		// A window that appears while the turn waits, such as one an
 		// application is still opening, is maximized as it was when the
 		// turn was recorded.
@@ -293,7 +419,14 @@ func (r *run) awaitScreen(ctx context.Context, index int, entry recording, turn 
 		if err != nil {
 			return view{}, false, err
 		}
-		if v, ok := r.turnView(current, entry, turn); ok && matches(current, v, turn) {
+		// A capture of windows shows them as no capture of the whole screen
+		// does, so a turn recorded on the whole screen is recorded again.
+		// A turn recorded on windows waits for them to show.
+		kind := r.shown.kind()
+		if kind == captureWindows && kindOf(turn.Capture) != kind {
+			return view{}, false, nil
+		}
+		if v, ok := r.turnView(current, entry, turn); ok && kind == kindOf(turn.Capture) && matches(current, v, turn) {
 			return v, true, nil
 		}
 		if !time.Now().Before(deadline) {

@@ -44,6 +44,7 @@ func TestExecuteStartWithWaitReturnsRunResult(t *testing.T) {
 	server.CreateDAG(t, "mcp_execute_wait", `steps:
   - name: main
     run: "echo done"
+    output: RESULT
 `)
 	session := server.Connect(t, "")
 
@@ -66,6 +67,7 @@ func TestExecuteStartWithWaitReturnsRunResult(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, "mcp_execute_wait", run["name"])
 	require.NotEmpty(t, run["statusLabel"])
+	require.Equal(t, map[string]any{"result": "done"}, run["outputs"])
 
 	steps, ok := run["steps"].([]any)
 	require.True(t, ok)
@@ -145,6 +147,39 @@ steps:
 	require.Equal(t, true, output["completed"])
 }
 
+// A run started for a slot gets that slot's window; a time no schedule fires
+// is accepted with a warning.
+func TestExecuteStartForScheduleSlot(t *testing.T) {
+	server := mcptest.NewServer(t)
+	server.CreateDAG(t, "mcp_execute_slot", `schedule: "0 * * * *"
+steps:
+  - name: main
+    run: "echo done"
+`)
+	session := server.Connect(t, "")
+
+	result := callExecute(t, session, map[string]any{
+		"action":       "start",
+		"name":         "mcp_execute_slot",
+		"scheduleTime": "2026-03-13T12:10:00Z",
+		"wait":         true,
+	})
+	require.False(t, result.IsError)
+	output := mcptest.StructuredMap(t, result)
+	require.Equal(t, true, output["completed"])
+	warnings, ok := output["warnings"].([]any)
+	require.True(t, ok)
+	require.Len(t, warnings, 1)
+	assert.Contains(t, warnings[0], "is not a fire time of the schedule")
+
+	future := callExecute(t, session, map[string]any{
+		"action":       "start",
+		"name":         "mcp_execute_slot",
+		"scheduleTime": "2999-01-01T00:00:00Z",
+	})
+	require.True(t, future.IsError)
+}
+
 func TestExecuteInputErrorsAreStructured(t *testing.T) {
 	server := mcptest.NewServer(t)
 	session := server.Connect(t, "")
@@ -183,6 +218,16 @@ func TestExecuteInputErrorsAreStructured(t *testing.T) {
 			name:      "start rejects enqueue-only field",
 			arguments: map[string]any{"action": "start", "name": "etl", "queue": "batch"},
 			field:     "queue",
+		},
+		{
+			name:      "retry rejects scheduleTime",
+			arguments: map[string]any{"action": "retry", "name": "etl", "dagRunId": "run-1", "scheduleTime": "latest"},
+			field:     "scheduleTime",
+		},
+		{
+			name:      "inline spec rejects scheduleTime",
+			arguments: map[string]any{"action": "start", "name": "etl", "spec": "steps: []", "scheduleTime": "latest"},
+			field:     "scheduleTime",
 		},
 	}
 
@@ -223,6 +268,20 @@ func readRun(t *testing.T, session *mcpsdk.ClientSession, name, dagRunID, subRun
 	data, ok := mcptest.StructuredMap(t, result)["data"].(map[string]any)
 	require.True(t, ok)
 	return data
+}
+
+// pollRun reads a root run's detail model for a poll, reporting a failed
+// read to c so the poll tries again.
+func pollRun(t *testing.T, c *assert.CollectT, session *mcpsdk.ClientSession, name, dagRunID string) (map[string]any, bool) {
+	result, err := session.CallTool(mcptest.Context(t), &mcpsdk.CallToolParams{
+		Name:      "dagu_read",
+		Arguments: map[string]any{"target": "run", "name": name, "dagRunId": dagRunID},
+	})
+	if !assert.NoError(c, err) || !assert.False(c, result.IsError, "dagu_read failed") {
+		return nil, false
+	}
+	run, ok := mcptest.StructuredMap(t, result)["data"].(map[string]any)
+	return run, assert.True(c, ok)
 }
 
 func readStep(t *testing.T, run map[string]any, name string) map[string]any {
@@ -337,11 +396,18 @@ func TestExecuteRefusesDecisionFromEarlierAttempt(t *testing.T) {
 
 	var current string
 	require.EventuallyWithT(t, func(c *assert.CollectT) {
-		run := readRun(t, session, dagName, dagRunID, "")
+		// A read can fail while the run's new attempt starts, so a failed
+		// read is polled again rather than failing the test.
+		run, ok := pollRun(t, c, session, dagName, dagRunID)
+		if !ok {
+			return
+		}
 		current, _ = run["attemptId"].(string)
 		assert.NotEqual(c, earlier, current)
 		assert.Equal(c, "waiting", readStep(t, run, "deploy_gate")["statusLabel"])
-	}, mcptest.Timeout, 250*time.Millisecond, "the pushed-back gate never waited again in a new attempt")
+		// The gate waits before the run does, and only a waiting run takes a decision.
+		assert.Equal(c, "waiting", run["statusLabel"])
+	}, mcptest.Timeout, 250*time.Millisecond, "the pushed-back run never waited again in a new attempt")
 
 	result = callExecute(t, session, map[string]any{
 		"action":    "approve",
@@ -416,6 +482,11 @@ func TestExecuteDecidesSubDAGRunStep(t *testing.T) {
 	require.Equal(t, "child_gate", output["stepName"])
 
 	require.NotEqual(t, "waiting", readStep(t, readRun(t, session, parentName, dagRunID, subRunID), "child_gate")["statusLabel"])
+
+	// The approval resumes the parent run in a new `dagu retry` process, which
+	// finishes the child. Waiting for the parent keeps that process inside the
+	// test's home.
+	server.WaitForDAGRunStatus(t, parentName, dagRunID, api.StatusSuccess)
 }
 
 // Refused decisions leave the waiting run untouched, so the cases share one run.
@@ -491,4 +562,99 @@ func TestExecuteDecisionErrors(t *testing.T) {
 		"stepName": "deploy_gate",
 	})
 	requireExecuteError(t, result, "resource_not_found", "")
+}
+
+// The backfill actions plan, submit, and cancel a backfill of past slots.
+func TestExecuteBackfill(t *testing.T) {
+	server := mcptest.NewServer(t)
+	server.CreateDAG(t, "mcp_backfill", `schedule: "0 2 * * *"
+steps:
+  - name: main
+    run: "echo done"
+`)
+	session := server.Connect(t, "")
+
+	dry := callExecute(t, session, map[string]any{
+		"action": "backfill",
+		"name":   "mcp_backfill",
+		"from":   "2025-10-01T00:00:00Z",
+		"to":     "2025-10-03T23:00:00Z",
+		"dryRun": true,
+	})
+	require.False(t, dry.IsError)
+	plan, ok := mcptest.StructuredMap(t, dry)["plan"].(map[string]any)
+	require.True(t, ok)
+	slots, ok := plan["slots"].([]any)
+	require.True(t, ok)
+	require.Len(t, slots, 3)
+	revision, ok := plan["revision"].(string)
+	require.True(t, ok)
+
+	submitted := callExecute(t, session, map[string]any{
+		"action":   "backfill",
+		"name":     "mcp_backfill",
+		"from":     "2025-10-01T00:00:00Z",
+		"to":       "2025-10-03T23:00:00Z",
+		"revision": revision,
+	})
+	require.False(t, submitted.IsError)
+	output := mcptest.StructuredMap(t, submitted)
+	backfillID, ok := output["backfillId"].(string)
+	require.True(t, ok)
+	require.Len(t, backfillID, 8)
+	assert.Equal(t, "dag", output["targetType"])
+	assert.Equal(t, "", output["dagRunId"])
+	assert.NotEmpty(t, output["references"])
+
+	// A backfill is changed only through the DAG it belongs to.
+	server.CreateDAG(t, "mcp_other", `schedule: "0 2 * * *"
+steps:
+  - name: main
+    run: "echo done"
+`)
+	requireExecuteError(t, callExecute(t, session, map[string]any{
+		"action":     "backfill_cancel",
+		"name":       "mcp_other",
+		"backfillId": backfillID,
+	}), "invalid_tool_input", "backfillId")
+
+	stale := callExecute(t, session, map[string]any{
+		"action":   "backfill",
+		"name":     "mcp_backfill",
+		"from":     "2025-10-01T00:00:00Z",
+		"rerun":    "all",
+		"revision": "stale",
+	})
+	requireExecuteError(t, stale, "conflict", "")
+
+	cancelled := callExecute(t, session, map[string]any{
+		"action":     "backfill_cancel",
+		"name":       "mcp_backfill",
+		"backfillId": backfillID,
+	})
+	require.False(t, cancelled.IsError)
+	backfill, ok := mcptest.StructuredMap(t, cancelled)["backfill"].(map[string]any)
+	require.True(t, ok)
+	assert.Equal(t, "cancelled", backfill["status"])
+}
+
+func TestExecuteBackfillInputErrors(t *testing.T) {
+	server := mcptest.NewServer(t)
+	session := server.Connect(t, "")
+
+	requireExecuteError(t, callExecute(t, session, map[string]any{
+		"action": "backfill_cancel",
+		"name":   "mcp_backfill",
+	}), "invalid_tool_input", "backfillId")
+	requireExecuteError(t, callExecute(t, session, map[string]any{
+		"action": "start",
+		"name":   "mcp_backfill",
+		"from":   "2025-10-01",
+	}), "invalid_tool_input", "from")
+	requireExecuteError(t, callExecute(t, session, map[string]any{
+		"action":   "backfill",
+		"name":     "mcp_backfill",
+		"from":     "2025-10-01",
+		"dagRunId": "run-1",
+	}), "invalid_tool_input", "dagRunId")
 }

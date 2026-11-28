@@ -35,8 +35,10 @@ import (
 	"github.com/dagucloud/dagu/v2/internal/persis/file"
 	filebaseconfig "github.com/dagucloud/dagu/v2/internal/persis/file/baseconfig"
 	filedagrun "github.com/dagucloud/dagu/v2/internal/persis/file/dagrun"
+	"github.com/dagucloud/dagu/v2/internal/persis/file/migration"
 	"github.com/dagucloud/dagu/v2/internal/persis/store"
 	"github.com/dagucloud/dagu/v2/internal/proc"
+	"github.com/dagucloud/dagu/v2/internal/project"
 	"github.com/dagucloud/dagu/v2/internal/queue"
 	runtimepkg "github.com/dagucloud/dagu/v2/internal/runtime"
 	"github.com/dagucloud/dagu/v2/internal/runtime/agent"
@@ -45,7 +47,6 @@ import (
 	"github.com/dagucloud/dagu/v2/internal/service/frontend"
 	"github.com/dagucloud/dagu/v2/internal/serviceregistry"
 	"github.com/dagucloud/dagu/v2/internal/spec"
-	"github.com/dagucloud/dagu/v2/internal/workspace"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -56,6 +57,26 @@ var setupLock sync.Mutex
 var builtExecutableOnce sync.Once
 var builtExecutablePath string
 var builtExecutableErr error
+
+// builtExecutableDir is the temporary directory holding the executable this
+// process built.
+var builtExecutableDir string
+
+// mainRunning reports whether the package's tests run through Main.
+var mainRunning bool
+var removeStaleDirsOnce sync.Once
+
+const (
+	// executableDirPattern names the directory holding the executable a test
+	// process builds.
+	executableDirPattern = "dagu-test-bin-*"
+	// homeDirPattern matches the home directory Setup creates, named after a
+	// UUID.
+	homeDirPattern = "dagu-test-????????-????-????-????-????????????*"
+	// staleDirAge is how old a directory left by a test process must be
+	// before a later process removes it. No test process runs this long.
+	staleDirAge = 6 * time.Hour
+)
 
 var (
 	latestStatusAssertTimeout  = helperLatestStatusAssertTimeout()
@@ -175,12 +196,26 @@ func WithWorkerWaitTimeout(timeout time.Duration) HelperOption {
 }
 
 // WithBuiltExecutable makes Setup build the current ./cmd binary once and use it
-// as cfg.Paths.Executable for subprocess-based tests.
+// as cfg.Paths.Executable for subprocess-based tests. A package using it must
+// call Main from its TestMain so the binary does not outlive the test process;
+// Setup fails the test otherwise.
 func WithBuiltExecutable() HelperOption {
 	return func(opts *Options) {
 		opts.UseBuiltExecutable = true
 	}
 }
+
+// Main runs the tests of a package and then removes the executable that
+// WithBuiltExecutable built for them.
+func Main(m *testing.M) {
+	mainRunning = true
+	code := m.Run()
+	removeBuiltExecutable()
+	os.Exit(code)
+}
+
+// noLiveRuns stops no run: a test's data directory has no v2 run.
+func noLiveRuns(context.Context) ([]string, error) { return nil, nil }
 
 // Setup creates and returns a Helper preconfigured for tests.
 //
@@ -188,6 +223,7 @@ func WithBuiltExecutable() HelperOption {
 func Setup(t *testing.T, opts ...HelperOption) Helper {
 	setupLock.Lock()
 	defer setupLock.Unlock()
+	removeStaleDirsOnce.Do(removeStaleDirs)
 
 	// Save the original working directory and restore it after the test.
 	// This is important because some tests (via agent) may change the working
@@ -282,6 +318,18 @@ func Setup(t *testing.T, opts ...HelperOption) Helper {
 	cfg.Paths.ConfigFileUsed = configFile
 	cfg.Core.BaseEnv = config.NewBaseEnv(buildHelperChildEnv(cfg.Core.BaseEnv.AsSlice(), tmpDir, configFile, executablePath, cfg.Core.DefaultShell))
 	writeHelperConfigFile(t, cfg, configFile)
+	if cfg.ProjectsEnabled {
+		// The config file that subprocesses read sets each of these paths,
+		// which places the default project's state under them.
+		cfg.Paths.Explicit = config.ExplicitPaths{
+			LogDir: true, ArtifactDir: true, DAGRunsDir: true, DAGRunWorkDir: true,
+			QueueDir: true, SuspendFlagsDir: true, ProcDir: true,
+		}
+		// A first start migrates the data directory before any service
+		// registers. Services that a test starts in-process skip that step,
+		// and a command would take them for v2 ones and wait.
+		require.NoError(t, migration.New(cfg, file.NewServiceRegistry(cfg), noLiveRuns).Run(ctx))
+	}
 
 	ctx = config.WithConfig(ctx, cfg)
 
@@ -300,9 +348,20 @@ func Setup(t *testing.T, opts ...HelperOption) Helper {
 	artifactRepository := file.NewArtifactRepository(cfg)
 	procRepository := newProcRepository(cfg)
 	backend := file.NewBackend(cfg.Paths)
-	queueStore := store.NewQueueStore(backend.Collection(persis.CollectionQueue))
-	stateStore := store.NewDAGStateStore(backend.Collection(persis.CollectionDAGState))
+	var queueStore queue.QueueStore = store.NewQueueStore(backend.Collection(persis.CollectionQueue))
+	var stateStore dagrun.StateStore = store.NewDAGStateStore(backend.Collection(persis.CollectionDAGState))
 	serviceMonitor := file.NewServiceRegistry(cfg)
+	if cfg.ProjectsEnabled {
+		// The default project's stores open on its own paths, as in the
+		// subprocesses.
+		stores, err := file.NewProjectStores(ctx, cfg, file.NewServerStores(cfg),
+			project.Project{Name: project.DefaultName}, file.ProjectStoreOptions{})
+		require.NoError(t, err)
+		dagRepository, err = stores.OpenDAGRepository(file.WithDAGSkipExamples(true))
+		require.NoError(t, err)
+		dagRunRepository, artifactRepository = stores.DAGRunRepository, stores.ArtifactRepository
+		procRepository, queueStore, stateStore = stores.ProcRepository, stores.QueueStore, stores.StateStore
+	}
 	workerHeartbeatStore := store.NewWorkerHeartbeatStore(backend.Collection(persis.CollectionWorkerHeartbeats))
 	leaseCollection := backend.Collection(persis.CollectionDAGRunLeases)
 	activeRunCollection := backend.Collection(persis.CollectionActiveDistributedRuns)
@@ -380,8 +439,12 @@ func writeHelperConfigFile(t *testing.T, cfg *config.Config, configPath string) 
 	if cfg.Core.TZ != "" {
 		configData["tz"] = cfg.Core.TZ
 	}
+	if cfg.ProjectsEnabled {
+		// A subprocess must serve projects as its parent does.
+		configData["experimental_projects"] = true
+	}
 
-	configData["paths"] = map[string]any{
+	paths := map[string]any{
 		"dags_dir":             cfg.Paths.DAGsDir,
 		"log_dir":              cfg.Paths.LogDir,
 		"artifact_dir":         cfg.Paths.ArtifactDir,
@@ -397,6 +460,11 @@ func writeHelperConfigFile(t *testing.T, cfg *config.Config, configPath string) 
 		"service_registry_dir": cfg.Paths.ServiceRegistryDir,
 		"users_dir":            cfg.Paths.UsersDir,
 		"executable":           cfg.Paths.Executable,
+	}
+	configData["paths"] = paths
+	if cfg.ProjectsEnabled {
+		configData["experimental_projects"] = true
+		paths["projects_dir"] = cfg.Paths.ProjectsDir
 	}
 	configData["dag_discovery"] = map[string]any{
 		"recursive": cfg.DAGDiscovery.Recursive,
@@ -595,7 +663,7 @@ func (h Helper) DAG(t *testing.T, yamlContent string) DAG {
 	if h.Config.Paths.BaseConfig != "" {
 		loadOpts = append(loadOpts, spec.WithBaseConfig(h.Config.Paths.BaseConfig))
 	}
-	loadOpts = append(loadOpts, spec.WithWorkspaceBaseConfigDir(workspace.BaseConfigDir(h.Config.Paths.DAGsDir)))
+	loadOpts = append(loadOpts, spec.WithWorkspaceBaseConfigDir(h.Config.WorkspaceBaseConfigDir()))
 	dag, err := spec.Load(h.Context, testFile, loadOpts...)
 	require.NoError(t, err, "failed to load test DAG")
 
@@ -1128,6 +1196,10 @@ func getProjectRoot(t *testing.T) string {
 func buildCurrentExecutable(t *testing.T, root string) string {
 	t.Helper()
 
+	if !mainRunning {
+		t.Fatal("tests using WithBuiltExecutable must run through test.Main; add a TestMain that calls it")
+	}
+
 	builtExecutableOnce.Do(func() {
 		// On CI the build step already compiles .local/bin/dagu[.exe] from the
 		// current commit before tests run. Reusing that binary avoids a redundant
@@ -1147,11 +1219,12 @@ func buildCurrentExecutable(t *testing.T, root string) string {
 			}
 		}
 
-		tmpDir, err := os.MkdirTemp("", "dagu-test-bin-*")
+		tmpDir, err := os.MkdirTemp("", executableDirPattern)
 		if err != nil {
 			builtExecutableErr = fmt.Errorf("failed to create temp dir for test executable: %w", err)
 			return
 		}
+		builtExecutableDir = tmpDir
 
 		path := filepath.Join(tmpDir, "dagu")
 		if runtime.GOOS == "windows" {
@@ -1178,4 +1251,25 @@ func buildCurrentExecutable(t *testing.T, root string) string {
 	require.NotEmpty(t, builtExecutablePath)
 
 	return builtExecutablePath
+}
+
+// removeBuiltExecutable removes the executable this process built.
+func removeBuiltExecutable() {
+	if builtExecutableDir != "" {
+		_ = os.RemoveAll(builtExecutableDir)
+	}
+}
+
+// removeStaleDirs removes what ended test processes left in the temporary
+// directory: the executable of a process that exited without Main removing
+// it, and the home of a test that was killed before its cleanup ran.
+func removeStaleDirs() {
+	for _, pattern := range []string{executableDirPattern, homeDirPattern} {
+		dirs, _ := filepath.Glob(filepath.Join(os.TempDir(), pattern))
+		for _, dir := range dirs {
+			if info, err := os.Stat(dir); err == nil && time.Since(info.ModTime()) > staleDirAge {
+				_ = os.RemoveAll(dir)
+			}
+		}
+	}
 }

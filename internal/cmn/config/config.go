@@ -24,6 +24,7 @@ type Config struct {
 	Core            Core
 	OpenCode        OpenCodeConfig
 	Browser         BrowserConfig
+	Untrusted       UntrustedConfig
 	Server          Server
 	EventStore      EventStoreConfig
 	Webhooks        WebhooksConfig
@@ -44,9 +45,15 @@ type Config struct {
 	Tunnel          TunnelConfig
 	Notices         []string
 	Warnings        []string
+	// Sources holds, by config key such as "coordinator.host", where Load
+	// found the value of each peer.* key and of coordinator.host.
+	Sources map[string]ValueSource
 	// WorkspaceAccessKeys lists the workspace access keys the configuration
-	// sets. Workspaces are removed in v3.0, which makes these keys unknown.
+	// sets. v3.0 reads them as their project equivalents until v3.1.
 	WorkspaceAccessKeys []string
+	// ProjectsEnabled turns projects on. It comes from the undocumented
+	// experimental_projects key and is off by default.
+	ProjectsEnabled bool
 }
 
 // OpenCodeConfig configures the process-local managed OpenCode service.
@@ -62,6 +69,15 @@ type BrowserConfig struct {
 	// this host, for hosts where the sandbox cannot start. Pages are then
 	// isolated from the host only by the operating system user.
 	NoSandbox bool
+	// MaxOpen is the most browsers open at once on this host, counting
+	// browser steps and browser sessions; a browser past it waits for one
+	// to close. Zero sets no limit.
+	MaxOpen int
+	// SlotsDir is where the browsers open on this host are counted toward
+	// MaxOpen. Every Dagu process counting in the same directory shares
+	// the limit, whatever its data directory. Empty counts them under the
+	// data directory, for this Dagu instance alone.
+	SlotsDir string
 	// ClientCertificates are presented by every browser started on this
 	// host, after the certificates a step names itself.
 	ClientCertificates []BrowserClientCertificate
@@ -72,7 +88,18 @@ type BrowserConfig struct {
 	// operating system for a client certificate. Unset, it is on whenever
 	// the browser presents certificates.
 	GuardClientCertificates *bool
+	// WriteGate is the least strict write gate mode a browser on this host
+	// runs in, one of BrowserWriteGateModes; a step or a session may only
+	// ask for a stricter one. Empty runs no gate.
+	WriteGate string
+	// WritePolicy is the file of the write gate policy browser steps on
+	// this host follow: the sign-in endpoints whose writes are sent.
+	WritePolicy string
 }
+
+// BrowserWriteGateModes are the modes browser.write_gate takes. The write
+// gate defines what each does.
+var BrowserWriteGateModes = []string{"off", "record", "ask", "rehearse"}
 
 // BrowserTrustedCA adds server certificate authorities for specific hosts.
 type BrowserTrustedCA struct {
@@ -144,6 +171,8 @@ func (c BrowserClientCertificate) Validate() error {
 type DAGDiscoveryConfig struct {
 	Recursive bool
 	Symlinks  bool
+	// SkipDirs names root-level directories recursive discovery omits.
+	SkipDirs []string
 }
 
 const DefaultWebhookMaxPayloadSize = 1 * 1024 * 1024
@@ -248,6 +277,7 @@ type Server struct {
 	APIBasePath       string
 	Headless          bool
 	CheckUpdates      bool
+	AllowWebUpgrade   bool
 	AccessLog         AccessLogMode // "all", "non-public", or "none" (default)
 	LatestStatusToday bool
 	TLS               *TLSConfig
@@ -436,12 +466,23 @@ type OIDCRoleMapping struct {
 	RoleAttributePath      string                          // jq expression for role extraction
 	RoleAttributeStrict    bool                            // Deny login if no global or workspace mapping matches
 	SkipOrgRoleSync        bool                            // Keep first-login role and workspace access assignments
+	// ProjectMappings and DefaultProjectAccess apply in place of the
+	// workspace keys while projects are on, and are empty while they are off.
+	ProjectMappings      map[string][]ProjectMappingGrant // IdP group -> project grants
+	DefaultProjectAccess string                           // Default: "all"; required with project mappings
 }
 
 // OIDCWorkspaceGrant assigns an OIDC group member a role in one workspace.
 type OIDCWorkspaceGrant struct {
 	Workspace string `mapstructure:"workspace" json:"workspace"`
 	Role      string `mapstructure:"role" json:"role"`
+}
+
+// ProjectMappingGrant assigns a group member a role in the project with the
+// given name.
+type ProjectMappingGrant struct {
+	Project string `mapstructure:"project" json:"project" yaml:"project"`
+	Role    string `mapstructure:"role" json:"role" yaml:"role"`
 }
 
 const (
@@ -452,8 +493,11 @@ const (
 )
 
 // WorkspaceAccessPolicyActive reports whether OIDC login manages workspace access.
+// While projects are on, it also reports whether login manages project
+// grants.
 func (m OIDCRoleMapping) WorkspaceAccessPolicyActive() bool {
-	return len(m.WorkspaceMappings) > 0 || m.DefaultWorkspaceAccess == OIDCDefaultWorkspaceAccessNone
+	return len(m.WorkspaceMappings) > 0 || m.DefaultWorkspaceAccess == OIDCDefaultWorkspaceAccessNone ||
+		len(m.ProjectMappings) > 0 || m.DefaultProjectAccess == projectAccessNone
 }
 
 // AuthTrustedProxy configures authentication delegated to an authenticating reverse proxy.
@@ -480,6 +524,10 @@ type TrustedProxyRoleMapping struct {
 	DefaultWorkspaceAccess string
 	RequireMapping         bool
 	SkipOrgRoleSync        bool
+	// ProjectMappings and DefaultProjectAccess apply in place of the
+	// workspace keys while projects are on, and are empty while they are off.
+	ProjectMappings      map[string][]ProjectMappingGrant
+	DefaultProjectAccess string
 }
 
 // TrustedProxyWorkspaceGrant assigns a proxy group member a role in one workspace.
@@ -498,6 +546,7 @@ const (
 // PathsConfig represents the file system paths configuration.
 type PathsConfig struct {
 	DAGsDir         string
+	ProjectsDir     string
 	WikiDir         string
 	WikiDirLegacy   bool
 	Executable      string
@@ -513,6 +562,7 @@ type PathsConfig struct {
 	AdminLogsDir          string
 	EventStoreDir         string
 	BaseConfig            string
+	CalendarsDir          string
 	AltDAGsDir            string
 	DAGRunsDir            string
 	DAGRunWorkDir         string
@@ -528,6 +578,24 @@ type PathsConfig struct {
 	ViewsDir              string
 	ConfigFileUsed        string
 	ConfigFilesUsed       []string
+	// DefaultConfigFile is the config.yaml in the config directory, which
+	// Load reads when no config file is given.
+	DefaultConfigFile string
+	// Explicit reports which paths the configuration sets rather than
+	// leaving to their defaults.
+	Explicit ExplicitPaths
+}
+
+// ExplicitPaths reports, for each path, whether config.yaml or the
+// environment sets it.
+type ExplicitPaths struct {
+	LogDir          bool
+	ArtifactDir     bool
+	DAGRunsDir      bool
+	DAGRunWorkDir   bool
+	QueueDir        bool
+	SuspendFlagsDir bool
+	ProcDir         bool
 }
 
 // SecretsConfig holds global defaults for external secret providers.
@@ -640,6 +708,16 @@ func (c *Config) FindQueueConfig(queueName string) *QueueConfig {
 	return nil
 }
 
+// QueueLimit returns how many runs of a queue run at once: the
+// max_active_runs of a configured queue, at least 1, or 1 for a DAG's own
+// queue.
+func (c *Config) QueueLimit(queueName string) int {
+	if queue := c.FindQueueConfig(queueName); queue != nil {
+		return max(queue.MaxActiveRuns, 1)
+	}
+	return 1
+}
+
 // Coordinator represents the coordinator service configuration.
 type Coordinator struct {
 	Enabled    bool   // Default: true
@@ -652,6 +730,11 @@ type Coordinator struct {
 	// is held for one to register before the run fails. Default: 2m; 0 refuses
 	// such a dispatch at once.
 	WorkerWaitTimeout time.Duration
+	// RequireToken rejects calls that do not carry the peer token. When
+	// false, such calls are accepted with a warning.
+	RequireToken bool
+	// RequireTLS refuses calls over h2c on a coordinator with a peer CA.
+	RequireTLS bool
 }
 
 // Worker represents the worker configuration.
@@ -679,6 +762,10 @@ type SignalHandlingConfig struct {
 	// a supervising process (server, scheduler, start-all) to the process
 	// groups of running DAG-run subprocesses it launched. Default: false.
 	EnablePropagation bool
+	// DrainTimeout is how long a process stopping on SIGINT or SIGTERM waits
+	// for the DAG runs it started to finish, starting no new ones, before it
+	// stops them or leaves them running. Default: 0, no wait.
+	DrainTimeout time.Duration
 }
 
 // Scheduler represents the scheduler configuration.
@@ -689,11 +776,16 @@ type Scheduler struct {
 	ZombieDetectionInterval time.Duration // Default: 45s; 0 disables
 	RetryFailureWindow      time.Duration // Default: 24h; 0 disables DAG-level retry scanning. Current limitation: the window is evaluated from the original DAG-run timestamp/day bucket, not the latest failed attempt timestamp.
 	FailureThreshold        int           // Default: 3
+	// FailoverRecoveryWindow is how far back a scheduler that takes over from
+	// a failed one replays missed schedule slots. 0 disables the replay.
+	FailoverRecoveryWindow time.Duration // Default: 2m
 	// WakeHold is how long at most the scheduler holds its ticks after the
 	// host wakes from sleep, pausing itself until the pause is cleared through
 	// the API, so definitions can be refreshed before the first tick. 0 (the
 	// default) never holds.
 	WakeHold time.Duration
+	// BackfillMaxSlots bounds the slots of one backfill.
+	BackfillMaxSlots int // Default: 10000
 }
 
 // PostgresPoolConfig holds PostgreSQL connection pool settings for workers.
@@ -710,9 +802,36 @@ type Peer struct {
 	KeyFile       string
 	ClientCaFile  string
 	SkipTLSVerify bool
-	Insecure      bool          // Use h2c instead of TLS
+	// Insecure selects h2c instead of TLS. It is true while peer.insecure is
+	// unset; InsecureUnset tells an unset key from one set to true.
+	Insecure bool
+	// InsecureUnset reports that peer.insecure is unset. Insecure is then
+	// true, but a client with a TLS source still uses built-in TLS.
+	InsecureUnset bool
 	MaxRetries    int           // Default: 10 (exponential backoff, capped at 30s)
 	RetryInterval time.Duration // Default: 1s
+	// Token is the shared token peers send to the coordinator. Empty means
+	// the token the coordinator generates in TokenFile.
+	Token string
+	// TokenFile is where the coordinator keeps the token it generates, under
+	// the data directory. Processes that share the data directory read it.
+	TokenFile string
+	// CACertFile is the peer CA certificate. On a coordinator it is the CA
+	// that signs peer certificates, with CAKeyFile. On other processes it is
+	// the CA that signs coordinator certificates.
+	CACertFile string
+	// CAKeyFile is the private key of CACertFile. Only a coordinator reads it.
+	CAKeyFile string
+	// GeneratedCAFile is where the coordinator keeps the CA it generates,
+	// under the data directory, when neither a CA nor own certificates are set.
+	GeneratedCAFile string
+	// PublishedCAFile is the certificate of the CA a coordinator uses, which
+	// it keeps under the data directory for the clients that share it.
+	PublishedCAFile string
+	// FallbackFile is where clients keep, under the data directory, the
+	// coordinator addresses on which built-in TLS failed, so later processes
+	// on the host use h2c there without another failed handshake.
+	FallbackFile string
 }
 
 // Validate performs basic validation on the configuration to ensure required fields are set
@@ -766,13 +885,41 @@ func (c *Config) Validate() error {
 	if err := c.validateWebhooks(); err != nil {
 		return err
 	}
+	if err := ValidatePeerToken(c.Core.Peer.Token); err != nil {
+		return fmt.Errorf("peer.token %w", err)
+	}
+	return c.validatePeerCA()
+}
+
+// validatePeerCA rejects peer CA settings that contradict other peer
+// settings. Each check involves a CA key, so no setup without one fails.
+func (c *Config) validatePeerCA() error {
+	peer := c.Core.Peer
+	if (peer.CACertFile != "" || peer.CAKeyFile != "") &&
+		(peer.CertFile != "" || peer.KeyFile != "" || peer.ClientCaFile != "") {
+		return errors.New("use the built-in CA (peer.ca_cert_file, peer.ca_key_file) or your own certificates (peer.cert_file, peer.key_file, peer.client_ca_file), not both")
+	}
+	if peer.CACertFile != "" && peer.SkipTLSVerify {
+		return errors.New("peer.skip_tls_verify turns off the check that peer.ca_cert_file makes: remove one")
+	}
+	return nil
+}
+
+// ValidatePeerToken rejects a token that gRPC metadata cannot carry, which
+// holds any byte outside printable ASCII.
+func ValidatePeerToken(token string) error {
+	for i := range len(token) {
+		if token[i] < 0x20 || token[i] > 0x7e {
+			return errors.New("must contain only printable ASCII characters")
+		}
+	}
 	return nil
 }
 
 func (c *Config) validateOpenCode() error {
 	for _, key := range c.OpenCode.EnvPassthrough {
 		normalized := strings.ToUpper(strings.TrimSpace(key))
-		if normalized == "OPENCODE_SERVER_USERNAME" || normalized == "OPENCODE_SERVER_PASSWORD" || strings.HasPrefix(normalized, "_DAGU_INTERNAL_") {
+		if normalized == "OPENCODE_PASSWORD" || normalized == "OPENCODE_SERVER_USERNAME" || normalized == "OPENCODE_SERVER_PASSWORD" || strings.HasPrefix(normalized, "_DAGU_INTERNAL_") {
 			return fmt.Errorf("opencode.env_passthrough must not include reserved variable %q", key)
 		}
 	}
@@ -813,6 +960,9 @@ func (c *Config) validateScheduler() error {
 	}
 	if c.Scheduler.RetryFailureWindow < 0 {
 		return fmt.Errorf("scheduler.retry_failure_window must be >= 0")
+	}
+	if c.Scheduler.FailoverRecoveryWindow < 0 {
+		return fmt.Errorf("scheduler.failover_recovery_window must be >= 0")
 	}
 	return nil
 }
@@ -1000,7 +1150,7 @@ func (c *Config) validateBuiltinAuth() error {
 	if (ia.Username == "") != (ia.Password == "") {
 		return fmt.Errorf("auth.builtin.initial_admin requires both username and password to be set, or neither")
 	}
-	if err := validateOIDCWorkspaceMappings(c.Server.Auth.OIDC.RoleMapping); err != nil {
+	if err := validateOIDCMappings(c.Server.Auth.OIDC.RoleMapping, c.ProjectsEnabled); err != nil {
 		return err
 	}
 
@@ -1115,7 +1265,8 @@ func (c *Config) validateTrustedProxyAuth() error {
 	if err := validateTrustedProxyHeaderName("auth.proxy.headers.user", trustedProxy.Headers.User); err != nil {
 		return err
 	}
-	hasMappings := len(trustedProxy.RoleMapping.GroupMappings) > 0 || len(trustedProxy.RoleMapping.WorkspaceMappings) > 0
+	hasMappings := len(trustedProxy.RoleMapping.GroupMappings) > 0 || len(trustedProxy.RoleMapping.WorkspaceMappings) > 0 ||
+		len(trustedProxy.RoleMapping.ProjectMappings) > 0
 	if trustedProxy.RoleMapping.RequireMapping && !hasMappings {
 		return fmt.Errorf("auth.proxy.role_mapping.require_mapping requires at least one group_mappings or workspace_mappings entry")
 	}
@@ -1135,7 +1286,13 @@ func (c *Config) validateTrustedProxyAuth() error {
 	if err := validateProxyButtonLabel(trustedProxy.ButtonLabel); err != nil {
 		return err
 	}
-	return validateTrustedProxyRoleMapping(trustedProxy.RoleMapping)
+	if err := validateTrustedProxyRoleMapping(trustedProxy.RoleMapping); err != nil {
+		return err
+	}
+	if c.ProjectsEnabled {
+		return validateTrustedProxyProjectMappings(trustedProxy.RoleMapping)
+	}
+	return nil
 }
 
 func validateTrustedProxySource(source string) error {

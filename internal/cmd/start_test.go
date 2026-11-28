@@ -9,16 +9,20 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/dagucloud/dagu/v2/internal/cmd"
+	"github.com/dagucloud/dagu/v2/internal/cmn/buildenv"
 	"github.com/dagucloud/dagu/v2/internal/dagrun"
 	"github.com/dagucloud/dagu/v2/internal/ir"
 	"github.com/dagucloud/dagu/v2/internal/persis"
 	"github.com/dagucloud/dagu/v2/internal/spec"
 	"github.com/dagucloud/dagu/v2/internal/test"
+	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/require"
 )
 
@@ -104,6 +108,20 @@ steps:
 		Args:        []string{"start", relativePath},
 		ExpectedOut: []string{"Step started"},
 	})
+}
+
+// A test file does not start: its name resolves to no DAG, and its path
+// fails to load as a DAG. Both errors point at dagu test.
+func TestStartRejectsTestFile(t *testing.T) {
+	th := test.SetupCommand(t)
+	th.CreateDAGFile(t, "release.test.yaml", "cases:\n  - name: deploys\n")
+	t.Chdir(th.Config.Paths.DAGsDir)
+
+	for _, arg := range []string{"release.test", "./release.test.yaml"} {
+		err := th.RunCommandWithError(t, cmd.Start(), test.CmdTest{Args: []string{"start", arg}})
+		require.ErrorIs(t, err, spec.ErrTestFile, arg)
+		require.ErrorContains(t, err, "dagu test", arg)
+	}
 }
 
 func TestStartCommand_BuiltExecutablePreservesExplicitEnv(t *testing.T) {
@@ -622,8 +640,180 @@ func TestCmdStart_Only(t *testing.T) {
 		require.Equal(t, "RESULT=got-from-source", outputVariable(t, status.Nodes[1], "RESULT"))
 	})
 
-	// A supplied output stands in for the skipped producer without any
-	// earlier run.
+	// A carried step that changed since its run is refused with what changed,
+	// and --allow-changed reuses its outputs anyway and records the change.
+	t.Run("ChangedStep", func(t *testing.T) {
+		t.Parallel()
+		th := test.SetupCommand(t)
+		dag := th.DAG(t, outputsDAG)
+		th.RunCommand(t, cmd.Start(), test.CmdTest{
+			Args: []string{"start", "--run-id=source", dag.Location},
+		})
+		require.NoError(t, os.WriteFile(dag.Location, []byte(strings.Replace(outputsDAG, "echo from-source", "echo from-edit", 1)), 0o600))
+
+		err := th.RunCommandWithError(t, cmd.Start(), test.CmdTest{
+			Args: []string{"start", "--run-id=refused", "--only=consume", "--outputs-from=source", dag.Location},
+		})
+		require.ErrorContains(t, err, "step produce cannot be reused from run source: the step changed since that run; pass --allow-changed to reuse the changed steps anyway")
+
+		th.RunCommand(t, cmd.Start(), test.CmdTest{
+			Args: []string{"start", "--run-id=allowed", "--only=consume", "--outputs-from=source", "--allow-changed", dag.Location},
+		})
+		status := readRunStatus(t, th, dag.Name, "allowed")
+		require.Equal(t, "RESULT=got-from-source", outputVariable(t, status.Nodes[1], "RESULT"))
+		require.Len(t, status.ReusedInputs, 1)
+		require.Equal(t, []ir.StepChange{ir.StepChangeStep}, status.ReusedInputs[0].Changes)
+	})
+
+	// --reuse-from runs only the steps that changed since a run, and the
+	// steps after them; the others carry their outputs from that run.
+	t.Run("ReuseFrom", func(t *testing.T) {
+		t.Parallel()
+		th := test.SetupCommand(t)
+		dag := th.DAG(t, outputsDAG)
+		th.RunCommand(t, cmd.Start(), test.CmdTest{
+			Args: []string{"start", "--run-id=source", dag.Location},
+		})
+		require.NoError(t, os.WriteFile(dag.Location, []byte(strings.Replace(outputsDAG, "echo got-", "echo now-", 1)), 0o600))
+
+		th.RunCommand(t, cmd.Start(), test.CmdTest{
+			Args: []string{"start", "--run-id=reused", "--reuse-from=source", dag.Location},
+		})
+
+		status := readRunStatus(t, th, dag.Name, "reused")
+		require.Equal(t, []ir.NodeStatus{ir.NodeSkipped, ir.NodeSucceeded}, nodeStatuses(status))
+		require.Equal(t, "RESULT=now-from-source", outputVariable(t, status.Nodes[1], "RESULT"))
+
+		err := th.RunCommandWithError(t, cmd.Start(), test.CmdTest{
+			Args: []string{"start", "--run-id=both", "--reuse-from=source", "--only=consume", dag.Location},
+		})
+		require.ErrorContains(t, err, "--reuse-from chooses the steps to run itself")
+	})
+
+	// --output-from names the run that gives the outputs of one skipped step,
+	// and the run records that run with the times of the source step.
+	t.Run("OutputFrom", func(t *testing.T) {
+		t.Parallel()
+		th := test.SetupCommand(t)
+		dag := th.DAG(t, outputsDAG)
+		th.RunCommand(t, cmd.Start(), test.CmdTest{
+			Args: []string{"start", "--run-id=source", dag.Location},
+		})
+
+		th.RunCommand(t, cmd.Start(), test.CmdTest{
+			Args: []string{"start", "--run-id=only", "--only=consume", "--output-from=produce=source", dag.Location},
+		})
+
+		status := readRunStatus(t, th, dag.Name, "only")
+		require.Equal(t, []ir.NodeStatus{ir.NodeSkipped, ir.NodeSucceeded}, nodeStatuses(status))
+		require.Equal(t, "RESULT=got-from-source", outputVariable(t, status.Nodes[1], "RESULT"))
+		source := readRunStatus(t, th, dag.Name, "source")
+		require.Len(t, status.ReusedInputs, 1)
+		reused := status.ReusedInputs[0]
+		require.Equal(t, "produce", reused.Step)
+		require.Equal(t, "source", reused.RunID)
+		require.Equal(t, ir.ReusedInputViaRun, reused.Via)
+		require.NotEmpty(t, reused.StartedAt)
+		require.Equal(t, source.Nodes[0].StartedAt, reused.StartedAt)
+		require.Equal(t, source.Nodes[0].FinishedAt, reused.FinishedAt)
+	})
+
+	// The run of --output-from wins over --outputs-from for its step.
+	t.Run("OutputFromWinsOverOutputsFrom", func(t *testing.T) {
+		t.Parallel()
+		th := test.SetupCommand(t)
+		dag := th.DAG(t, `steps:
+  - id: produce
+    run: echo from-${DAG_RUN_ID}
+    output: VALUE
+  - id: consume
+    depends: produce
+    run: echo got-${VALUE}
+    output: RESULT
+`)
+		for _, id := range []string{"first", "second"} {
+			th.RunCommand(t, cmd.Start(), test.CmdTest{
+				Args: []string{"start", "--run-id=" + id, dag.Location},
+			})
+		}
+
+		th.RunCommand(t, cmd.Start(), test.CmdTest{
+			Args: []string{"start", "--run-id=only", "--only=consume", "--outputs-from=first", "--output-from=produce=second", dag.Location},
+		})
+
+		status := readRunStatus(t, th, dag.Name, "only")
+		require.Equal(t, "RESULT=got-from-second", outputVariable(t, status.Nodes[1], "RESULT"))
+		require.Len(t, status.ReusedInputs, 1)
+		require.Equal(t, "second", status.ReusedInputs[0].RunID)
+	})
+
+	t.Run("OutputFromRunOfAnotherDAG", func(t *testing.T) {
+		t.Parallel()
+		th := test.SetupCommand(t)
+		dag := th.DAG(t, outputsDAG)
+		other := th.DAG(t, "steps:\n  - id: other\n    run: echo other\n")
+		th.RunCommand(t, cmd.Start(), test.CmdTest{
+			Args: []string{"start", "--run-id=elsewhere", other.Location},
+		})
+
+		err := th.RunCommandWithError(t, cmd.Start(), test.CmdTest{
+			Args: []string{"start", "--run-id=only", "--only=consume", "--output-from=produce=elsewhere", dag.Location},
+		})
+		require.ErrorContains(t, err, "step produce cannot be reused from run elsewhere: the run does not exist for DAG "+dag.Name)
+		requireNoRun(t, th, dag.Name, "only")
+	})
+
+	t.Run("OutputFromMissingRun", func(t *testing.T) {
+		t.Parallel()
+		th := test.SetupCommand(t)
+		dag := th.DAG(t, outputsDAG)
+
+		err := th.RunCommandWithError(t, cmd.Start(), test.CmdTest{
+			Args: []string{"start", "--run-id=only", "--only=consume", "--output-from=produce=missing", dag.Location},
+		})
+		require.ErrorContains(t, err, "step produce cannot be reused from run missing: the run does not exist for DAG "+dag.Name)
+		requireNoRun(t, th, dag.Name, "only")
+	})
+
+	t.Run("OutputFromFailedStep", func(t *testing.T) {
+		t.Parallel()
+		th := test.SetupCommand(t)
+		dag := th.DAG(t, `steps:
+  - id: produce
+    run: exit 1
+    output: VALUE
+  - id: consume
+    depends: produce
+    run: echo got-${VALUE}
+`)
+		_ = th.RunCommandWithError(t, cmd.Start(), test.CmdTest{
+			Args: []string{"start", "--run-id=source", dag.Location},
+		})
+
+		err := th.RunCommandWithError(t, cmd.Start(), test.CmdTest{
+			Args: []string{"start", "--run-id=only", "--only=consume", "--output-from=produce=source", dag.Location},
+		})
+		require.ErrorContains(t, err, "step produce cannot be reused from run source: the step did not succeed there")
+		requireNoRun(t, th, dag.Name, "only")
+	})
+
+	t.Run("OutputFromSelectedStep", func(t *testing.T) {
+		t.Parallel()
+		th := test.SetupCommand(t)
+		dag := th.DAG(t, outputsDAG)
+		th.RunCommand(t, cmd.Start(), test.CmdTest{
+			Args: []string{"start", "--run-id=source", dag.Location},
+		})
+
+		err := th.RunCommandWithError(t, cmd.Start(), test.CmdTest{
+			Args: []string{"start", "--run-id=only", "--only=consume", "--output-from=consume=source", dag.Location},
+		})
+		require.ErrorContains(t, err, `names step "consume", which is selected to run`)
+		requireNoRun(t, th, dag.Name, "only")
+	})
+
+	// The deprecated --output stands in for the skipped producer without any
+	// earlier run, and records no source run.
 	t.Run("SetsOutput", func(t *testing.T) {
 		t.Parallel()
 		th := test.SetupCommand(t)
@@ -636,6 +826,7 @@ func TestCmdStart_Only(t *testing.T) {
 		status := readRunStatus(t, th, dag.Name, "only")
 		require.Equal(t, []ir.NodeStatus{ir.NodeSkipped, ir.NodeSucceeded}, nodeStatuses(status))
 		require.Equal(t, "RESULT=got-given", outputVariable(t, status.Nodes[1], "RESULT"))
+		require.Empty(t, status.ReusedInputs)
 	})
 
 	t.Run("OutputOverridesSource", func(t *testing.T) {
@@ -692,11 +883,17 @@ func TestCmdStart_Only(t *testing.T) {
 		{name: "NeedsOnly", args: []string{"--outputs-from=source"}, wantErr: "--outputs-from requires --only"},
 		{name: "FromRunID", args: []string{"--only=first", "--from-run-id=source"}, wantErr: "--only cannot be combined with --from-run-id"},
 		{name: "SubDAGRun", args: []string{"--only=first", "--run-id=child", "--parent=parent:run", "--root=parent:run"}, wantErr: "--only cannot be combined with --parent"},
+		{name: "OutputFromNeedsOnly", args: []string{"--output-from=first=source"}, wantErr: "--output-from requires --only"},
+		{name: "OutputFromWithoutRun", args: []string{"--only=third", "--output-from=first"}, wantErr: `invalid --output-from "first": expected <step>=<run-id>`},
+		{name: "OutputFromWithoutStep", args: []string{"--only=third", "--output-from==source"}, wantErr: `invalid --output-from "=source": expected <step>=<run-id>`},
+		{name: "OutputFromTwice", args: []string{"--only=third", "--output-from=first=a", "--output-from=first=b"}, wantErr: `--output-from names step "first" more than once`},
 		{name: "OutputNeedsOnly", args: []string{"--output=first.value=x"}, wantErr: "--output requires --only"},
 		{name: "OutputWithoutValue", args: []string{"--only=third", "--output=first.value"}, wantErr: `invalid --output "first.value": expected <step>.<name>=<value>`},
 		{name: "OutputWithoutName", args: []string{"--only=third", "--output=first=x"}, wantErr: `invalid --output "first": expected <step>.<name>=<value>`},
 		{name: "OutputTwice", args: []string{"--only=third", "--output=first.value=a", "--output=first.value=b"}, wantErr: `--output sets "first.value" more than once`},
 		{name: "OutputOfSelectedStep", args: []string{"--only=third", "--output=third.value=x"}, wantErr: `cannot set outputs of step "third": it is selected to run`},
+		{name: "ReuseFromEmpty", args: []string{"--reuse-from= "}, wantErr: "--reuse-from must name a run"},
+		{name: "ReuseFromSubDAGRun", args: []string{"--reuse-from=source", "--run-id=child", "--parent=parent:run", "--root=parent:run"}, wantErr: "--reuse-from cannot be combined with --parent"},
 	}
 	for _, tt := range rejects {
 		t.Run(tt.name, func(t *testing.T) {
@@ -737,6 +934,13 @@ func readRunStatus(t *testing.T, th test.Command, dagName, dagRunID string) *ir.
 	status, err := attempt.ReadStatus(th.Context)
 	require.NoError(t, err)
 	return status
+}
+
+// requireNoRun makes sure that a rejected start left no run behind.
+func requireNoRun(t *testing.T, th test.Command, dagName, dagRunID string) {
+	t.Helper()
+	_, err := th.DAGRunRepository.FindAttempt(th.Context, ir.NewDAGRunRef(dagName, dagRunID))
+	require.ErrorIs(t, err, dagrun.ErrDAGRunIDNotFound)
 }
 
 func nodeStatuses(status *ir.DAGRunStatus) []ir.NodeStatus {
@@ -835,4 +1039,91 @@ func writeLegacyCommandProcFile(
 	require.NoError(t, os.Chtimes(path, heartbeatAt, heartbeatAt))
 
 	return path
+}
+
+// A DAG with a restart_policy has one run at a time: no command starts a run
+// next to the active one. Once none is active, a manual start works again.
+func TestStartCommand_ServiceDAGRunsOneAtATime(t *testing.T) {
+	t.Parallel()
+
+	th := test.SetupCommand(t)
+	dag := th.DAG(t, `restart_policy: always
+restart_wait_sec: 1
+steps:
+  - name: "1"
+    run: "echo ok"
+`)
+	th.RunCommand(t, cmd.Start(), test.CmdTest{Args: []string{"start", "--run-id=ended", dag.Location}})
+	th.RunCommand(t, cmd.Enqueue(), test.CmdTest{Args: []string{"enqueue", "--run-id=queued", dag.Location}})
+
+	for _, tt := range []struct {
+		name    string
+		command *cobra.Command
+		args    []string
+	}{
+		{"Start", cmd.Start(), []string{"start", dag.Location}},
+		{"StartStep", cmd.Start(), []string{"start", "--only=1", dag.Location}},
+		{"StartFromRun", cmd.Start(), []string{"start", "--from-run-id=ended", dag.Name}},
+		{"Enqueue", cmd.Enqueue(), []string{"enqueue", dag.Location}},
+		{"Retry", cmd.Retry(), []string{"retry", "--run-id=ended", dag.Name}},
+	} {
+		err := th.RunCommandWithError(t, tt.command, test.CmdTest{Args: tt.args})
+		require.ErrorContains(t, err, "restart_policy", tt.name)
+	}
+
+	th.RunCommand(t, cmd.Dequeue(), test.CmdTest{Args: []string{"dequeue", dag.ProcGroup(), "--dag-run", dag.Name + ":queued"}})
+	th.RunCommand(t, cmd.Start(), test.CmdTest{Args: []string{"start", "--run-id=back", dag.Location}})
+}
+
+// Other DAGs can run next to an active run.
+func TestStartCommand_OtherDAGRunsNextToActiveRun(t *testing.T) {
+	t.Parallel()
+
+	th := test.SetupCommand(t)
+	dag := th.DAG(t, `steps:
+  - name: "1"
+    run: "echo ok"
+`)
+	th.RunCommand(t, cmd.Enqueue(), test.CmdTest{Args: []string{"enqueue", "--run-id=queued", dag.Location}})
+	th.RunCommand(t, cmd.Start(), test.CmdTest{Args: []string{"start", "--run-id=next", dag.Location}})
+}
+
+// The scheduler follows the current definition, so a run whose snapshot predates
+// the restart_policy is refused like any other.
+func TestStartCommand_ServiceDAGFollowsCurrentDefinition(t *testing.T) {
+	t.Parallel()
+
+	const steps = `steps:
+  - name: "1"
+    run: "echo ok"
+`
+	th := test.SetupCommand(t)
+	dag := th.DAG(t, steps)
+	th.RunCommand(t, cmd.Start(), test.CmdTest{Args: []string{"start", "--run-id=ended", dag.Location}})
+
+	require.NoError(t, os.WriteFile(dag.Location, []byte("restart_policy: always\nrestart_wait_sec: 1\n"+steps), 0600))
+	th.RunCommand(t, cmd.Enqueue(), test.CmdTest{Args: []string{"enqueue", "--run-id=queued", dag.Location}})
+
+	err := th.RunCommandWithError(t, cmd.Retry(), test.CmdTest{Args: []string{"retry", "--run-id=ended", dag.Name}})
+	require.ErrorContains(t, err, "restart_policy")
+	err = th.RunCommandWithError(t, cmd.Start(), test.CmdTest{Args: []string{"start", "--from-run-id=ended", dag.Name}})
+	require.ErrorContains(t, err, "restart_policy")
+}
+
+// A run removes the build env file its launcher wrote for it, so the file
+// does not outlive a launcher that ends first.
+func TestStartRemovesItsBuildEnvFile(t *testing.T) {
+	th := test.SetupCommand(t, test.WithBuiltExecutable())
+	dag := th.DAG(t, "steps:\n  - command: echo ok\n")
+	env, cleanup, err := buildenv.Prepare(buildenv.NewSnapshot([]string{"KEY=value"}, false))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = cleanup() })
+
+	start := exec.Command(th.Config.Paths.Executable, test.WithConfigFlag([]string{"start", "-q", dag.Location}, th.Config)...) //nolint:gosec // Test executes the repository binary.
+	start.Env = append(th.ChildEnv, env...)
+	output, err := start.CombinedOutput()
+	require.NoError(t, err, "output: %s", output)
+
+	_, err = os.Stat(strings.TrimPrefix(env[0], buildenv.PresolvedEnvFileKey+"="))
+	require.ErrorIs(t, err, os.ErrNotExist)
 }

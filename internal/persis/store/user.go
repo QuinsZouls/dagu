@@ -4,14 +4,19 @@
 package store
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/url"
+	"slices"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/dagucloud/dagu/v2/internal/auth"
+	"github.com/dagucloud/dagu/v2/internal/cmn/logger"
 	"github.com/dagucloud/dagu/v2/internal/persis"
 )
 
@@ -33,25 +38,24 @@ type UserStore struct {
 
 // NewUserStore creates a UserStore backed by col.
 func NewUserStore(col persis.Collection) (*UserStore, error) {
-	s := &UserStore{
-		col:                    col,
-		byUsername:             make(map[string]string),
-		byOIDCIdentity:         make(map[string]string),
-		byTrustedProxyIdentity: make(map[string]string),
-	}
-	if err := s.rebuildIndex(context.Background()); err != nil {
+	s := &UserStore{col: col}
+	if err := s.rebuildIndexLocked(context.Background()); err != nil {
 		return nil, fmt.Errorf("user store: build index: %w", err)
 	}
 	return s, nil
 }
 
-func (s *UserStore) rebuildIndex(ctx context.Context) error {
+// rebuildIndexLocked replaces the indexes with ones built from the collection
+// and keeps the current ones on error. The caller holds mu.
+func (s *UserStore) rebuildIndexLocked(ctx context.Context) error {
 	recs, err := listAll(ctx, s.col, persis.ListQuery{})
 	if err != nil {
 		return err
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	byUsername := make(map[string]string, len(recs))
+	byOIDCIdentity := make(map[string]string)
+	byTrustedProxyIdentity := make(map[string]string)
+	var count int64
 	for _, rec := range recs {
 		var stored auth.UserForStorage
 		if err := persis.Decode(rec, &stored); err != nil {
@@ -60,19 +64,27 @@ func (s *UserStore) rebuildIndex(ctx context.Context) error {
 		if err := validateTrustedProxyIdentity(stored.AuthProvider, stored.TrustedProxySource, stored.TrustedProxyUser, stored.OIDCIssuer, stored.OIDCSubject); err != nil {
 			return fmt.Errorf("user %q: %w", stored.ID, err)
 		}
-		s.byUsername[stored.Username] = stored.ID
+		if otherID, exists := byUsername[stored.Username]; exists {
+			logger.Warn(ctx, "user store: two records share a username",
+				slog.String("username", stored.Username),
+				slog.String("login_user_id", stored.ID),
+				slog.String("other_user_id", otherID))
+		}
+		byUsername[stored.Username] = stored.ID
 		if stored.OIDCIssuer != "" && stored.OIDCSubject != "" {
-			s.byOIDCIdentity[oidcKey(stored.OIDCIssuer, stored.OIDCSubject)] = stored.ID
+			byOIDCIdentity[oidcKey(stored.OIDCIssuer, stored.OIDCSubject)] = stored.ID
 		}
 		if stored.TrustedProxyUser != "" {
 			key := trustedProxyKey(stored.TrustedProxySource, stored.TrustedProxyUser)
-			if _, exists := s.byTrustedProxyIdentity[key]; exists {
+			if _, exists := byTrustedProxyIdentity[key]; exists {
 				return fmt.Errorf("user %q: %w", stored.ID, auth.ErrTrustedProxyIdentityAlreadyExists)
 			}
-			s.byTrustedProxyIdentity[key] = stored.ID
+			byTrustedProxyIdentity[key] = stored.ID
 		}
-		s.count++
+		count++
 	}
+	s.byUsername, s.byOIDCIdentity, s.byTrustedProxyIdentity = byUsername, byOIDCIdentity, byTrustedProxyIdentity
+	s.count = count
 	return nil
 }
 
@@ -112,6 +124,16 @@ func (s *UserStore) Create(ctx context.Context, user *auth.User) error {
 		if _, exists := s.byOIDCIdentity[oidcKey(user.OIDCIssuer, user.OIDCSubject)]; exists {
 			return auth.ErrOIDCIdentityAlreadyExists
 		}
+	}
+	claimed := userKeys{username: user.Username}
+	if user.OIDCIssuer != "" && user.OIDCSubject != "" {
+		claimed.oidc = oidcKey(user.OIDCIssuer, user.OIDCSubject)
+	}
+	if user.TrustedProxyUser != "" {
+		claimed.proxy = trustedProxyKey(user.TrustedProxySource, user.TrustedProxyUser)
+	}
+	if err := s.findStoredConflict(ctx, user.ID, claimed); err != nil {
+		return err
 	}
 	if err := s.col.Put(ctx, &persis.Record{
 		ID:        user.ID,
@@ -264,14 +286,26 @@ func (s *UserStore) Update(ctx context.Context, user *auth.User) error {
 	newOIDCKey := oidcKey(user.OIDCIssuer, user.OIDCSubject)
 
 	// Conflict checks before writing.
+	var claimed userKeys
 	if existingStored.Username != user.Username {
 		if id, taken := s.byUsername[user.Username]; taken && id != user.ID {
 			return auth.ErrUserAlreadyExists
 		}
+		claimed.username = user.Username
 	}
 	if oldOIDCKey != newOIDCKey && user.OIDCIssuer != "" && user.OIDCSubject != "" {
 		if id, taken := s.byOIDCIdentity[newOIDCKey]; taken && id != user.ID {
 			return auth.ErrOIDCIdentityAlreadyExists
+		}
+		claimed.oidc = newOIDCKey
+	}
+	if err := s.findStoredConflict(ctx, user.ID, claimed); err != nil {
+		return err
+	}
+	release := func() {}
+	if claimed.username != "" {
+		if release, err = s.releaseUsername(ctx, existingStored.Username, user.ID); err != nil {
+			return err
 		}
 	}
 
@@ -286,12 +320,12 @@ func (s *UserStore) Update(ctx context.Context, user *auth.User) error {
 
 	// Update indices after successful write.
 	if existingStored.Username != user.Username {
-		delete(s.byUsername, existingStored.Username)
+		release()
 		s.byUsername[user.Username] = user.ID
 	}
 	if oldOIDCKey != newOIDCKey {
 		if existingStored.OIDCIssuer != "" && existingStored.OIDCSubject != "" {
-			delete(s.byOIDCIdentity, oldOIDCKey)
+			deleteOwned(s.byOIDCIdentity, oldOIDCKey, user.ID)
 		}
 		if user.OIDCIssuer != "" && user.OIDCSubject != "" {
 			s.byOIDCIdentity[newOIDCKey] = user.ID
@@ -354,9 +388,16 @@ func (s *UserStore) patchLocked(ctx context.Context, id string, patch auth.UserP
 	if stored.Username == "" {
 		return nil, auth.ErrInvalidUsername
 	}
+	release := func() {}
 	if stored.Username != oldUsername {
 		if existingID, taken := s.byUsername[stored.Username]; taken && existingID != id {
 			return nil, auth.ErrUserAlreadyExists
+		}
+		if err := s.findStoredConflict(ctx, id, userKeys{username: stored.Username}); err != nil {
+			return nil, err
+		}
+		if release, err = s.releaseUsername(ctx, oldUsername, id); err != nil {
+			return nil, err
 		}
 	}
 
@@ -412,7 +453,7 @@ func (s *UserStore) patchLocked(ctx context.Context, id string, patch auth.UserP
 		return nil, err
 	}
 	if stored.Username != oldUsername {
-		delete(s.byUsername, oldUsername)
+		release()
 		s.byUsername[stored.Username] = id
 	}
 	return stored.ToUser(), nil
@@ -424,6 +465,7 @@ func (s *UserStore) SyncAuthorization(
 	id string,
 	role auth.Role,
 	workspaceAccess *auth.WorkspaceAccess,
+	projectGrants *[]auth.ProjectGrant,
 ) (auth.AuthorizationSyncResult, error) {
 	if id == "" {
 		return auth.AuthorizationSyncResult{}, auth.ErrInvalidUserID
@@ -456,9 +498,11 @@ func (s *UserStore) SyncAuthorization(
 	result := auth.AuthorizationSyncResult{
 		PreviousRole:            stored.Role,
 		PreviousWorkspaceAccess: auth.CloneWorkspaceAccess(stored.WorkspaceAccess),
+		PreviousProjectGrants:   slices.Clone(stored.ProjectGrants),
 	}
 	if stored.Role == role &&
-		(workspaceAccess == nil || auth.WorkspaceAccessEqual(stored.WorkspaceAccess, workspaceAccess)) {
+		(workspaceAccess == nil || auth.WorkspaceAccessEqual(stored.WorkspaceAccess, workspaceAccess)) &&
+		(projectGrants == nil || projectGrantsEqual(stored.ProjectGrants, *projectGrants)) {
 		result.User = stored.ToUser()
 		return result, nil
 	}
@@ -466,6 +510,9 @@ func (s *UserStore) SyncAuthorization(
 	stored.Role = role
 	if workspaceAccess != nil {
 		stored.WorkspaceAccess = auth.CloneWorkspaceAccess(workspaceAccess)
+	}
+	if projectGrants != nil {
+		stored.ProjectGrants = slices.Clone(*projectGrants)
 	}
 	stored.UpdatedAt = time.Now().UTC()
 	data, err := persis.Encode(&stored)
@@ -483,6 +530,15 @@ func (s *UserStore) SyncAuthorization(
 	result.User = stored.ToUser()
 	result.Changed = true
 	return result, nil
+}
+
+// projectGrantsEqual reports whether left and right hold the same grants in
+// any order.
+func projectGrantsEqual(left, right []auth.ProjectGrant) bool {
+	compare := func(a, b auth.ProjectGrant) int {
+		return cmp.Or(strings.Compare(a.ProjectID, b.ProjectID), strings.Compare(string(a.Role), string(b.Role)))
+	}
+	return slices.Equal(slices.SortedFunc(slices.Values(left), compare), slices.SortedFunc(slices.Values(right), compare))
 }
 
 // Delete removes a user by their ID.
@@ -534,25 +590,112 @@ func (s *UserStore) deleteLocked(ctx context.Context, id string, ensureActiveAdm
 		}
 	}
 
+	release, err := s.releaseUsername(ctx, stored.Username, id)
+	if err != nil {
+		return err
+	}
 	if err := s.col.Delete(ctx, id); err != nil {
 		return err
 	}
-	delete(s.byUsername, stored.Username)
+	release()
 	if stored.OIDCIssuer != "" && stored.OIDCSubject != "" {
-		delete(s.byOIDCIdentity, oidcKey(stored.OIDCIssuer, stored.OIDCSubject))
+		deleteOwned(s.byOIDCIdentity, oidcKey(stored.OIDCIssuer, stored.OIDCSubject), id)
 	}
 	if stored.TrustedProxyUser != "" {
-		delete(s.byTrustedProxyIdentity, trustedProxyKey(stored.TrustedProxySource, stored.TrustedProxyUser))
+		deleteOwned(s.byTrustedProxyIdentity, trustedProxyKey(stored.TrustedProxySource, stored.TrustedProxyUser), id)
 	}
 	s.count--
 	return nil
 }
 
-// Count returns the total number of users.
-func (s *UserStore) Count(_ context.Context) (int64, error) {
+// Count returns the total number of users. While the store holds no users,
+// Count re-reads the collection, so it counts a user that another process
+// sharing the collection created.
+func (s *UserStore) Count(ctx context.Context) (int64, error) {
 	s.mu.RLock()
-	defer s.mu.RUnlock()
+	n := s.count
+	s.mu.RUnlock()
+	if n > 0 {
+		return n, nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.count == 0 {
+		if err := s.rebuildIndexLocked(ctx); err != nil {
+			return 0, err
+		}
+	}
 	return s.count, nil
+}
+
+// releaseUsername prepares to drop id's index entry for username. It finds
+// another stored record that still has the username, as a restart would, and
+// returns a func that moves the entry to it once the caller's write succeeds.
+// The caller holds mu.
+func (s *UserStore) releaseUsername(ctx context.Context, username, id string) (func(), error) {
+	if s.byUsername[username] != id {
+		return func() {}, nil
+	}
+	recs, err := listAll(ctx, s.col, persis.ListQuery{})
+	if err != nil {
+		return nil, err
+	}
+	var next string
+	for _, rec := range recs {
+		var stored auth.UserForStorage
+		if rec.ID == id || persis.Decode(rec, &stored) != nil {
+			continue
+		}
+		if stored.Username == username {
+			next = stored.ID
+		}
+	}
+	return func() {
+		if next == "" {
+			delete(s.byUsername, username)
+			return
+		}
+		s.byUsername[username] = next
+	}, nil
+}
+
+// userKeys holds the unique keys a write claims. An empty field is not
+// checked.
+type userKeys struct {
+	username string
+	oidc     string
+	proxy    string
+}
+
+// findStoredConflict reports a key in claimed that a record other than id
+// already holds in the collection. The indexes miss records written by
+// another process sharing the collection; this read does not.
+func (s *UserStore) findStoredConflict(ctx context.Context, id string, claimed userKeys) error {
+	if claimed == (userKeys{}) {
+		return nil
+	}
+	recs, err := listAll(ctx, s.col, persis.ListQuery{})
+	if err != nil {
+		return err
+	}
+	for _, rec := range recs {
+		if rec.ID == id {
+			continue
+		}
+		var stored auth.UserForStorage
+		if err := persis.Decode(rec, &stored); err != nil {
+			continue
+		}
+		switch {
+		case claimed.proxy != "" && trustedProxyKey(stored.TrustedProxySource, stored.TrustedProxyUser) == claimed.proxy:
+			return auth.ErrTrustedProxyIdentityAlreadyExists
+		case claimed.username != "" && stored.Username == claimed.username:
+			return auth.ErrUserAlreadyExists
+		case claimed.oidc != "" && oidcKey(stored.OIDCIssuer, stored.OIDCSubject) == claimed.oidc:
+			return auth.ErrOIDCIdentityAlreadyExists
+		}
+	}
+	return nil
 }
 
 // ─── helpers ─────────────────────────────────────────────────────────────────
@@ -598,6 +741,14 @@ func oidcKey(issuer, subject string) string {
 
 func trustedProxyKey(source, user string) string {
 	return url.QueryEscape(source) + ":" + url.QueryEscape(user)
+}
+
+// deleteOwned removes key only while it maps to id, so removing one of two
+// records that share a key keeps the other one indexed.
+func deleteOwned(index map[string]string, key, id string) {
+	if index[key] == id {
+		delete(index, key)
+	}
 }
 
 func validateTrustedProxyIdentity(provider, source, user, oidcIssuer, oidcSubject string) error {

@@ -103,6 +103,13 @@ const (
 	buildFlagSkipBaseHandlers // Skip merging handlerOn from base config (for sub-DAG runs)
 	buildFlagValidateRuntimeParams
 	buildFlagDeferWorkerSelector
+	buildFlagBaseDefinition // Building a base config, before it merges into a DAG
+	buildFlagRunValues      // The run's dates and context are known
+	buildFlagDeferParamEval // Every params[].eval waits for the run
+	// buildFlagDeferAllParamEvals keeps every params[].eval waiting for the
+	// run, also when the worker selector reads a value.
+	buildFlagDeferAllParamEvals
+	buildFlagKeepActionWith // Each action step keeps its with as written
 )
 
 // buildOpts is used to control the behavior of the builder.
@@ -114,6 +121,8 @@ type buildOpts struct {
 	BaseConfigContent []byte
 	// WorkspaceBaseConfigDir contains per-workspace base configs at <workspace>/base.yaml.
 	WorkspaceBaseConfigDir string
+	// Calendars loads the calendar files that schedules name.
+	Calendars *CalendarSource
 	// Parameters specifies the Parameters to the DAG.
 	// Parameters are used to override the default Parameters in the DAG.
 	Parameters string
@@ -140,6 +149,10 @@ type buildOpts struct {
 	BuildEnv map[string]string
 	// RuntimeResolved reports whether BuildEnv contains the complete runtime environment.
 	RuntimeResolved bool
+	// RunDates and RunContext are the run's dates and context, which a
+	// param's eval may read. They are set with buildFlagRunValues.
+	RunDates   cmnvalue.Values
+	RunContext cmnvalue.BuiltinContext
 }
 
 // Has reports whether the flag is enabled on the current buildOpts.
@@ -301,6 +314,10 @@ func parseSecretRefs(ctx buildContext, d *dag) ([]secretref.Ref, error) {
 			return nil, ir.NewValidationError("secrets", def, fmt.Errorf("secret %q: registry ref must be a slash-separated lowercase slug path", def.Name))
 		}
 
+		if hasRef && secretref.IsReserved(def.Ref) {
+			return nil, ir.NewValidationError("secrets", def, fmt.Errorf("secret %q: %w", def.Name, reservedRefError(def.Ref)))
+		}
+
 		secrets = append(secrets, secretref.Ref{
 			Name:     def.Name,
 			Ref:      def.Ref,
@@ -311,6 +328,12 @@ func parseSecretRefs(ctx buildContext, d *dag) ([]secretref.Ref, error) {
 	}
 
 	return secrets, nil
+}
+
+// reservedRefError reports a registry ref under the reserved prefix, which no
+// DAG may name.
+func reservedRefError(ref string) error {
+	return fmt.Errorf("registry ref %q is reserved for the AI feature: no registry ref may start with %q", ref, secretref.ReservedPrefix)
 }
 
 func reservedSecretNameConflicts() map[string]string {
@@ -461,7 +484,22 @@ func buildStepFromRaw(ctx stepBuildContext, idx int, raw map[string]any, names m
 	if err != nil {
 		return nil, err
 	}
+	keepActionWith(ctx, builtStep, raw)
 	return builtStep, nil
+}
+
+// keepActionWith sets the with object that raw, a step as written, gives
+// its action, when the build keeps it. A step written without action keeps
+// none.
+func keepActionWith(ctx stepBuildContext, builtStep *ir.Step, raw map[string]any) {
+	if _, ok := raw["action"]; !ok || !ctx.opts.Has(buildFlagKeepActionWith) {
+		return
+	}
+	with, _ := raw["with"].(map[string]any)
+	builtStep.ActionWith = cloneMap(with)
+	if builtStep.ActionWith == nil {
+		builtStep.ActionWith = map[string]any{}
+	}
 }
 
 func buildStepFromSpec(
@@ -473,6 +511,7 @@ func buildStepFromSpec(
 	defs *defaults,
 	forcedName string,
 ) (*ir.Step, error) {
+	written := raw
 	if raw != nil {
 		_, hasRun := raw["run"]
 		_, hasAction := raw["action"]
@@ -517,6 +556,7 @@ func buildStepFromSpec(
 		}
 	}
 	finalizeBuiltStepName(names, builtStep, idx)
+	keepActionWith(ctx, builtStep, written)
 	return builtStep, nil
 }
 

@@ -21,11 +21,14 @@ import (
 	"github.com/dagucloud/dagu/v2/internal/cmn/masking"
 	"github.com/dagucloud/dagu/v2/internal/cmn/stringutil"
 	"github.com/dagucloud/dagu/v2/internal/dagrun"
+	"github.com/dagucloud/dagu/v2/internal/intake"
 	"github.com/dagucloud/dagu/v2/internal/ir"
 	"github.com/dagucloud/dagu/v2/internal/proc"
+	"github.com/dagucloud/dagu/v2/internal/queue"
 	"github.com/dagucloud/dagu/v2/internal/service/scheduler"
 	"github.com/dagucloud/dagu/v2/internal/spec"
 	"github.com/dagucloud/dagu/v2/internal/test"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -311,6 +314,49 @@ steps:
 		require.Equal(t, ir.TriggerTypeWebhook, latestStatus.TriggerType)
 	})
 
+	t.Run("QueueDispatchKeepsRetryDisabledAndTriggerSubject", func(t *testing.T) {
+		th := test.SetupCommand(t)
+		t.Setenv(runenv.EnvKeyQueueDispatchRetry, "1")
+
+		dagFile := th.DAG(t, `name: queue-dispatch-retry-disabled
+steps:
+  - name: "1"
+    run: echo ok
+`)
+		runID := "queue-dispatch-retry-disabled-run"
+		attempt, err := th.DAGRunRepository.CreateAttempt(th.Context, dagFile.DAG, time.Now(), runID, persis.DAGRunCreateAttemptOptions{})
+		require.NoError(t, err)
+		logPath := filepath.Join(th.Config.Paths.LogDir, "queue-dispatch-retry-disabled.log")
+		require.NoError(t, os.MkdirAll(filepath.Dir(logPath), 0o750))
+
+		subject := &ir.TriggerSubject{Type: "a2a", ID: "caller"}
+		status := ir.NewStatusBuilder(dagFile.DAG).Create(
+			runID,
+			ir.Queued,
+			0,
+			time.Time{},
+			ir.WithAttemptID(attempt.ID()),
+			ir.WithTriggerType(ir.TriggerTypeWebhook),
+			ir.WithQueuedAt(stringutil.FormatTime(time.Now())),
+			ir.WithLogFilePath(logPath),
+			ir.WithTriggerSubject(subject),
+			ir.WithRetryDisabled(true),
+		)
+		writeStatus(t, th.Context, attempt, status)
+
+		th.RunCommand(t, cmd.Retry(), test.CmdTest{
+			Args: []string{"retry", "--run-id=" + runID, dagFile.Location},
+		})
+
+		latest, err := th.DAGRunRepository.FindAttempt(th.Context, ir.NewDAGRunRef(dagFile.Name, runID))
+		require.NoError(t, err)
+		got, err := latest.ReadStatus(th.Context)
+		require.NoError(t, err)
+		require.Equal(t, ir.Succeeded, got.Status)
+		require.True(t, got.RetryDisabled)
+		require.Equal(t, subject, got.TriggerSubject)
+	})
+
 	t.Run("QueueDispatchRetryTriggerCreatesNewAttempt", func(t *testing.T) {
 		th := test.SetupCommand(t)
 		t.Setenv(runenv.EnvKeyQueueDispatchRetry, "1")
@@ -565,6 +611,8 @@ steps:
 			runID,
 			ir.TriggerTypeCatchUp,
 			scheduleTime,
+			ir.ScheduleWindow{},
+			"",
 			"",
 		))
 
@@ -579,6 +627,47 @@ steps:
 		require.Equal(t, ir.Succeeded, latestStatus.Status)
 		require.Equal(t, ir.TriggerTypeCatchUp, latestStatus.TriggerType)
 		require.Equal(t, masking.DefaultMaskString+"|", test.StatusOutputValue(t, latestStatus, "RESULT"))
+	})
+
+	// A backfill run keeps its backfill and its trigger type when the queue
+	// dispatches it and again when it is retried, so the rules that set
+	// backfill runs apart keep applying to it.
+	t.Run("BackfillRunKeepsIdentityThroughRetries", func(t *testing.T) {
+		t.Parallel()
+
+		th := test.SetupCommand(t)
+		dagFile := th.DAG(t, `name: backfill-retry-dag
+steps:
+  - name: "1"
+    run: echo backfill
+`)
+		runID := "backfill-bf123456-0-20261001T020000Z"
+		_, err := intake.EnqueueRun(th.Context, intake.QueueRequest{
+			DAGRunRepository: th.DAGRunRepository,
+			QueueStore:       th.QueueStore,
+			DAG:              dagFile.DAG,
+			DAGRunID:         runID,
+			LogBaseDir:       th.Config.Paths.LogDir,
+			ArtifactBaseDir:  th.Config.Paths.ArtifactDir,
+			TriggerType:      ir.TriggerTypeBackfill,
+			ScheduleTime:     "2026-10-01T02:00:00Z",
+			BackfillID:       "bf123456",
+		})
+		require.NoError(t, err)
+
+		ref := ir.NewDAGRunRef(dagFile.Name, runID)
+		for range 2 {
+			th.RunCommand(t, cmd.Retry(), test.CmdTest{Args: []string{"retry", "--run-id=" + runID, dagFile.Location}})
+
+			attempt, err := th.DAGRunRepository.FindAttempt(th.Context, ref)
+			require.NoError(t, err)
+			status, err := attempt.ReadStatus(th.Context)
+			require.NoError(t, err)
+			require.Equal(t, ir.Succeeded, status.Status)
+			require.Equal(t, ir.TriggerTypeBackfill, status.TriggerType)
+			require.Equal(t, "bf123456", status.BackfillID)
+			require.Equal(t, "2026-10-01T02:00:00Z", status.ScheduleTime)
+		}
 	})
 
 	t.Run("TrueRetryKeepsRetryTriggerType", func(t *testing.T) {
@@ -666,6 +755,34 @@ func TestRetryCommand_DownstreamRequiresStep(t *testing.T) {
 	})
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "--downstream requires --step")
+}
+
+func TestRetryCommand_RefusesRetryDisabledRun(t *testing.T) {
+	t.Parallel()
+
+	th := test.SetupCommand(t)
+	dag := th.DAG(t, `steps:
+  - name: "1"
+    run: echo ok
+`)
+	th.RunCommand(t, cmd.Start(), test.CmdTest{Args: []string{"start", dag.Location}})
+	first, err := th.DAGRunMgr.GetLatestStatus(th.Context, dag.DAG)
+	require.NoError(t, err)
+
+	attempt, err := th.DAGRunRepository.FindAttempt(th.Context, first.DAGRun())
+	require.NoError(t, err)
+	disabled := first
+	disabled.RetryDisabled = true
+	writeStatus(t, th.Context, attempt, disabled)
+
+	err = th.RunCommandWithError(t, cmd.Retry(), test.CmdTest{
+		Args: []string{"retry", "--run-id=" + first.DAGRunID, dag.Location},
+	})
+	require.ErrorIs(t, err, queue.ErrRetryDisabled)
+	after, err := th.DAGRunMgr.GetLatestStatus(th.Context, dag.DAG)
+	require.NoError(t, err)
+	assert.Equal(t, first.AttemptID, after.AttemptID)
+	assert.Equal(t, ir.Succeeded, after.Status)
 }
 
 func writeStatus(t *testing.T, ctx context.Context, attempt dagrun.Attempt, status ir.DAGRunStatus) {

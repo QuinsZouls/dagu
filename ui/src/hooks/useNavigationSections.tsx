@@ -8,6 +8,7 @@ import {
   BookOpen,
   ClipboardList,
   FileCode2,
+  CalendarDays,
   FileCog,
   Gauge,
   GitBranch,
@@ -16,6 +17,7 @@ import {
   Layers,
   Network,
   Package,
+  Plug,
   ScrollText,
   Server,
   SlidersHorizontal,
@@ -164,10 +166,25 @@ export function useNavigationSections(): {
           text: t('navigation.profilesSecrets'),
           icon: <SlidersHorizontal size={16} />,
         },
+        {
+          to: '/connections',
+          text: t('navigation.connections'),
+          icon: <Plug size={16} />,
+        },
         canWrite && {
           to: '/base-config',
           text: t('navigation.baseConfig'),
           icon: <FileCog size={16} />,
+        },
+        {
+          to: '/calendars',
+          text: t('navigation.calendars'),
+          icon: <CalendarDays size={16} />,
+        },
+        {
+          to: '/nodes',
+          text: t('navigation.nodes'),
+          icon: <Server size={16} />,
         },
         canManageWebhooks && {
           to: '/webhooks',

@@ -6,6 +6,7 @@ package runctx_test
 import (
 	"context"
 	"encoding/json"
+	"os"
 	"path/filepath"
 	"runtime"
 	"testing"
@@ -199,6 +200,65 @@ func TestNewContext_DAGWikiDir(t *testing.T) {
 	}
 }
 
+// The Wiki directory of a DAG named after a Windows device holds files on
+// every system. Linux and macOS keep the directory that earlier versions used.
+func TestNewContext_DAGWikiDirDeviceName(t *testing.T) {
+	t.Parallel()
+
+	wikiDir := t.TempDir()
+	cfg := &config.Config{}
+	cfg.Paths.WikiDir = wikiDir
+	ctx := config.WithConfig(context.Background(), cfg)
+	dag := &ir.DAG{Name: "nul", Labels: ir.NewLabels([]string{"workspace=nul"})}
+	ctx = runctx.NewContext(ctx, dag, "run-1", "test.log")
+	dir := runctx.GetContext(ctx).UserEnvsMap()[runenv.EnvKeyDAGWikiDir]
+
+	require.NoError(t, os.MkdirAll(dir, 0o750))
+	file := filepath.Join(dir, "notes.md")
+	require.NoError(t, os.WriteFile(file, []byte("notes"), 0o600))
+	data, err := os.ReadFile(file)
+	require.NoError(t, err)
+	assert.Equal(t, "notes", string(data))
+
+	if runtime.GOOS != "windows" {
+		assert.Equal(t, filepath.Join(wikiDir, "nul", "nul"), dir)
+	}
+}
+
+// Windows drops a trailing dot from a directory name, so the Wiki directory
+// of etl. is never the one of etl.
+func TestNewContext_DAGWikiDirKeepsTrailingDotApart(t *testing.T) {
+	t.Parallel()
+
+	wikiDir := t.TempDir()
+	require.NoError(t, os.Mkdir(filepath.Join(wikiDir, "etl"), 0o750))
+	cfg := &config.Config{}
+	cfg.Paths.WikiDir = wikiDir
+	ctx := config.WithConfig(context.Background(), cfg)
+	ctx = runctx.NewContext(ctx, &ir.DAG{Name: "etl."}, "run-1", "test.log")
+
+	dir := runctx.GetContext(ctx).UserEnvsMap()[runenv.EnvKeyDAGWikiDir]
+	require.NoError(t, os.MkdirAll(dir, 0o750))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "notes.md"), []byte("etl."), 0o600))
+	assert.NoFileExists(t, filepath.Join(wikiDir, "etl", "notes.md"))
+}
+
+// Earlier versions used the raw DAG name for the Wiki directory, which
+// Windows 11 accepts even for a device name such as con, so it is still used.
+func TestNewContext_DAGWikiDirKeepsRawName(t *testing.T) {
+	t.Parallel()
+
+	wikiDir := t.TempDir()
+	raw := filepath.Join(wikiDir, "con")
+	require.NoError(t, os.Mkdir(raw, 0o750))
+	cfg := &config.Config{}
+	cfg.Paths.WikiDir = wikiDir
+	ctx := config.WithConfig(context.Background(), cfg)
+	ctx = runctx.NewContext(ctx, &ir.DAG{Name: "con"}, "run-1", "test.log")
+
+	assert.Equal(t, raw, runctx.GetContext(ctx).UserEnvsMap()[runenv.EnvKeyDAGWikiDir])
+}
+
 func TestNewContext_DAGWikiDirRequiresConfig(t *testing.T) {
 	t.Parallel()
 
@@ -327,6 +387,10 @@ func TestNewContext_DAGEnvCanReferenceBuiltInRunContext(t *testing.T) {
 			"TRIGGER_ACTOR_REF=${context.trigger.actor}",
 			"STARTED_REF=${context.attempt.started_at}",
 			"SCHEDULED_REF=${context.run.scheduled_at}",
+			"INTERVAL_START_REF=${context.run.interval_start}",
+			"INTERVAL_END_REF=${context.run.interval_end}",
+			"NEXT_SCHEDULED_REF=${context.run.next_scheduled_at}",
+			"TIMEZONE_REF=${context.run.timezone}",
 			"ROOT_NAME_REF=${context.run.root_name}",
 			"ROOT_ID_REF=${context.run.root_id}",
 			"LOG_REF=${context.paths.log_file}",
@@ -344,6 +408,11 @@ func TestNewContext_DAGEnvCanReferenceBuiltInRunContext(t *testing.T) {
 		runctx.WithTriggerActor("alice"),
 		runctx.WithRunStartedAt(startedAt),
 		runctx.WithScheduleTime(scheduledAt),
+		runctx.WithScheduleWindow(ir.ScheduleWindow{
+			Start:    time.Date(2026, 3, 13, 9, 0, 0, 0, time.UTC),
+			Next:     time.Date(2026, 3, 13, 11, 0, 0, 0, time.UTC),
+			Timezone: "Asia/Tokyo",
+		}),
 		runctx.WithWorkDir(workDir),
 		runctx.WithArtifactDir(artifactDir),
 		runctx.WithRuntimeProfile("prod", profileResolvedAt, nil),
@@ -357,6 +426,10 @@ func TestNewContext_DAGEnvCanReferenceBuiltInRunContext(t *testing.T) {
 	assert.Equal(t, "alice", envs["TRIGGER_ACTOR_REF"])
 	assert.Equal(t, startedAt, envs["STARTED_REF"])
 	assert.Equal(t, scheduledAt, envs["SCHEDULED_REF"])
+	assert.Equal(t, "2026-03-13T09:00:00Z", envs["INTERVAL_START_REF"])
+	assert.Equal(t, scheduledAt, envs["INTERVAL_END_REF"])
+	assert.Equal(t, "2026-03-13T11:00:00Z", envs["NEXT_SCHEDULED_REF"])
+	assert.Equal(t, "Asia/Tokyo", envs["TIMEZONE_REF"])
 	assert.Equal(t, "root", envs["ROOT_NAME_REF"])
 	assert.Equal(t, "root-run-1", envs["ROOT_ID_REF"])
 	assert.Equal(t, logFile, envs["LOG_REF"])

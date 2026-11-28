@@ -31,6 +31,10 @@ type Step struct {
 	Dir string `json:"dir,omitempty"`
 	// ExecutorConfig contains the configuration for the executor.
 	ExecutorConfig ExecutorConfig `json:"executorConfig,omitzero"`
+	// ActionWith is the with object of a step written with action, as
+	// written, before any of its inputs move into other fields. Only a load
+	// that asks for it sets it, and it is never persisted.
+	ActionWith map[string]any `json:"-"`
 	// CmdWithArgs is the command with arguments for display purposes.
 	// Deprecated: Use Commands[0].CmdWithArgs instead. Kept for JSON backward compatibility.
 	CmdWithArgs string `json:"cmdWithArgs,omitempty"`
@@ -80,7 +84,7 @@ type Step struct {
 	Dependencies []string `json:"dependencies,omitempty"`
 	// Depends contains the list of step names to depend on.
 	Depends []string `json:"depends,omitempty"`
-	// InferredDepends lists producers derived from step-output references.
+	// InferredDepends lists producers derived from step-output references or matching build paths.
 	// Entries order execution like Depends but are reported separately.
 	InferredDepends []InferredDependency `json:"inferredDepends,omitempty"`
 	// ExplicitlyNoDeps indicates the depends field was explicitly set to empty
@@ -105,6 +109,8 @@ type Step struct {
 	Parallel *ParallelConfig `json:"parallel,omitempty"`
 	// Foreach contains the configuration for inline item-body iteration.
 	Foreach *ForeachConfig `json:"foreach,omitempty"`
+	// Nodes runs the step once per matched inventory node (RFC 013).
+	Nodes *NodeTargets `json:"nodes,omitempty"`
 	// Env contains environment variables for the step.
 	Env []string `json:"env,omitempty"`
 	// Params contains parameters/inputs for the step.
@@ -130,6 +136,10 @@ type Step struct {
 	Approval *ApprovalConfig `json:"approval,omitempty"`
 	// HumanTask configures a processless step completed by a local operator.
 	HumanTask *HumanTaskConfig `json:"humanTask,omitempty"`
+	// Untrusted marks a step that runs code that an agent wrote or controls. It
+	// is the effective value of the key untrusted (Spec 103, "Default of the
+	// key").
+	Untrusted bool `json:"untrusted,omitempty"`
 }
 
 const (
@@ -149,6 +159,11 @@ const (
 	// DAGU_OUTPUT_FILE.
 	StepDeclaredOutputSourceCapture = "capture"
 )
+
+// BrowserOutputDownloads is the output every browser step publishes: the
+// absolute paths of the files it downloaded, in the order they finished.
+// An extract schema may not list a property of that name.
+const BrowserOutputDownloads = "downloads"
 
 // StepOutputEntry defines one structured object-form output entry.
 type StepOutputEntry struct {
@@ -219,8 +234,8 @@ func (s Step) ValueOutputs() []StepOutputDeclaration {
 	return outputs
 }
 
-// InferredDependency records a producer step that a step-output reference
-// made a dependency, and the field path holding that reference.
+// InferredDependency records a producer step and, when known, the field
+// that introduced the dependency.
 type InferredDependency struct {
 	Step  string `json:"step"`
 	Field string `json:"field,omitempty"`
@@ -426,6 +441,17 @@ const (
 	RepeatModeUntil RepeatMode = "until"
 )
 
+// RepeatOnLimit is the type for the repeat-limit outcome.
+type RepeatOnLimit string
+
+const (
+	// RepeatOnLimitFail marks the step failed when an "until" loop exhausts
+	// its limit with the condition still unmet.
+	RepeatOnLimitFail RepeatOnLimit = "fail"
+	// RepeatOnLimitSucceed keeps the step's last result at the limit.
+	RepeatOnLimitSucceed RepeatOnLimit = "succeed"
+)
+
 // RepeatPolicy contains the repeat policy for a step.
 type RepeatPolicy struct {
 	// RepeatMode determines if and how the step should be repeated.
@@ -449,6 +475,10 @@ type RepeatPolicy struct {
 	Condition *Condition `json:"condition,omitempty"`
 	// ExitCode is the list of exit codes that should trigger a repeat.
 	ExitCode []int `json:"exitCode,omitempty"`
+	// OnLimit controls what happens when the repeat limit is reached with an
+	// "until" condition still unmet. Empty or "succeed" keeps the step's last
+	// result; "fail" marks the step failed.
+	OnLimit RepeatOnLimit `json:"onLimit,omitempty"`
 }
 
 // UnmarshalJSON implements the json.Unmarshaler interface for RepeatPolicy.
@@ -474,6 +504,7 @@ func (r *RepeatPolicy) UnmarshalJSON(data []byte) error {
 	r.Backoff = aux.Backoff
 	r.MaxInterval = aux.MaxInterval
 	r.MaxIntervalStr = aux.MaxIntervalStr
+	r.OnLimit = aux.OnLimit
 
 	// If RepeatMode is already set, we're done (new format)
 	if r.RepeatMode != "" {
@@ -567,6 +598,10 @@ const (
 
 	// ExecutorTypeParallel is the executor type for parallel steps.
 	ExecutorTypeParallel = "parallel"
+
+	// ExecutorTypeNodes is the executor type that runs a step with nodes as
+	// one bound child run per matched node (RFC 013).
+	ExecutorTypeNodes = "nodes"
 
 	// ExecutorTypeForeach is the executor type for foreach steps.
 	ExecutorTypeForeach = "foreach"

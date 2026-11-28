@@ -21,6 +21,7 @@ var legacyToSnakeCaseKey = map[string]string{
 	"apibaseurl":                       "api_base_url",
 	"publicurl":                        "public_url",
 	"checkupdates":                     "check_updates",
+	"allowwebupgrade":                  "allow_web_upgrade",
 	"defaultshell":                     "default_shell",
 	"logformat":                        "log_format",
 	"envpassthrough":                   "env_passthrough",
@@ -46,6 +47,7 @@ var legacyToSnakeCaseKey = map[string]string{
 	"gitsync":                          "git_sync",
 	"signalhandling":                   "signal_handling",
 	"signalhandling.enablepropagation": "signal_handling.enable_propagation",
+	"signalhandling.draintimeout":      "signal_handling.drain_timeout",
 
 	// TLS
 	"tls.certfile": "tls.cert_file",
@@ -97,6 +99,7 @@ var legacyToSnakeCaseKey = map[string]string{
 	"paths.adminlogsdir":       "paths.admin_logs_dir",
 	"paths.eventstoredir":      "paths.event_store_dir",
 	"paths.baseconfig":         "paths.base_config",
+	"paths.calendarsdir":       "paths.calendars_dir",
 	"paths.altdagsdir":         "paths.alt_dags_dir",
 	"paths.dagrunsdir":         "paths.dag_runs_dir",
 	"paths.dagrunworkdir":      "paths.dag_run_work_dir",
@@ -119,6 +122,8 @@ var legacyToSnakeCaseKey = map[string]string{
 	"peer.certfile":      "peer.cert_file",
 	"peer.keyfile":       "peer.key_file",
 	"peer.clientcafile":  "peer.client_ca_file",
+	"peer.cacertfile":    "peer.ca_cert_file",
+	"peer.cakeyfile":     "peer.ca_key_file",
 	"peer.skiptlsverify": "peer.skip_tls_verify",
 	"peer.maxretries":    "peer.max_retries",
 	"peer.retryinterval": "peer.retry_interval",
@@ -147,10 +152,12 @@ var legacyToSnakeCaseKey = map[string]string{
 	"scheduler.lockstalethreshold":      "scheduler.lock_stale_threshold",
 	"scheduler.lockretryinterval":       "scheduler.lock_retry_interval",
 	"scheduler.zombiedetectioninterval": "scheduler.zombie_detection_interval",
+	"scheduler.failoverrecoverywindow":  "scheduler.failover_recovery_window",
 	"scheduler.wakehold":                "scheduler.wake_hold",
 	"scheduler.heartbeatinterval":       "scheduler.heartbeat_interval",
 	"scheduler.stalethreshold":          "scheduler.stale_threshold",
 	"scheduler.failurethreshold":        "scheduler.failure_threshold",
+	"scheduler.backfillmaxslots":        "scheduler.backfill_max_slots",
 
 	// Proc
 	"proc.heartbeatinterval": "proc.heartbeat_interval",

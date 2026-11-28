@@ -509,6 +509,9 @@ type CreateAPIKeyInput struct {
 	AttributionClass   auth.APIKeyAttributionClass
 	OwnerUserID        string
 	ServiceAccountName string
+	// ProjectGrants limit the key to projects. With them, workspace access
+	// limited to no workspace leaves the key no server-wide role.
+	ProjectGrants []auth.ProjectGrant
 }
 
 // CreateAPIKeyResult contains the result of creating an API key.
@@ -530,7 +533,7 @@ func (s *Service) CreateAPIKey(ctx context.Context, input CreateAPIKeyInput, cre
 	if !input.Role.Valid() {
 		return nil, fmt.Errorf("invalid role: %s", input.Role)
 	}
-	if err := auth.ValidateWorkspaceAccess(input.Role, input.WorkspaceAccess, nil); err != nil {
+	if err := validateAPIKeyAccess(input.Role, input.WorkspaceAccess, input.ProjectGrants); err != nil {
 		return nil, err
 	}
 
@@ -550,6 +553,7 @@ func (s *Service) CreateAPIKey(ctx context.Context, input CreateAPIKeyInput, cre
 	}
 	apiKey.KeyDigest = keyParts.keyDigest
 	apiKey.WorkspaceAccess = auth.CloneWorkspaceAccess(input.WorkspaceAccess)
+	apiKey.ProjectGrants = slices.Clone(input.ProjectGrants)
 	if err := s.applyAPIKeyCreateMetadata(ctx, apiKey, input); err != nil {
 		return nil, err
 	}
@@ -634,6 +638,8 @@ type UpdateAPIKeyInput struct {
 	AttributionClass   *auth.APIKeyAttributionClass
 	OwnerUserID        *string
 	ServiceAccountName *string
+	// ProjectGrants, when non-nil, replaces the key's project grants.
+	ProjectGrants *[]auth.ProjectGrant
 }
 
 // UpdateAPIKey updates an existing API key.
@@ -680,11 +686,14 @@ func (s *Service) UpdateAPIKey(ctx context.Context, id string, input UpdateAPIKe
 	if input.ServiceAccountName != nil {
 		apiKey.ServiceAccountName = *input.ServiceAccountName
 	}
+	if input.ProjectGrants != nil {
+		apiKey.ProjectGrants = slices.Clone(*input.ProjectGrants)
+	}
 	if err := s.applyAPIKeyUpdateMetadata(ctx, apiKey); err != nil {
 		return nil, err
 	}
 
-	if err := auth.ValidateWorkspaceAccess(apiKey.Role, apiKey.WorkspaceAccess, nil); err != nil {
+	if err := validateAPIKeyAccess(apiKey.Role, apiKey.WorkspaceAccess, apiKey.ProjectGrants); err != nil {
 		return nil, err
 	}
 
@@ -856,6 +865,23 @@ func (s *Service) validateAPIKeyOwner(ctx context.Context, key *auth.APIKey) err
 		return ErrInvalidAPIKey
 	}
 	return nil
+}
+
+// validateAPIKeyAccess checks a key's role, workspace access, and project
+// grants. A key with project grants may have workspace access limited to no
+// workspace, which leaves it no server-wide role.
+func validateAPIKeyAccess(role auth.Role, workspaceAccess *auth.WorkspaceAccess, projectGrants []auth.ProjectGrant) error {
+	if err := auth.ValidateProjectGrants(projectGrants, nil); err != nil {
+		return err
+	}
+	access := auth.NormalizeWorkspaceAccess(workspaceAccess)
+	if len(projectGrants) > 0 && !access.All && len(access.Grants) == 0 {
+		if role != auth.RoleViewer {
+			return fmt.Errorf("%w: scoped workspace access requires global role viewer", auth.ErrInvalidWorkspaceAccess)
+		}
+		return nil
+	}
+	return auth.ValidateWorkspaceAccess(role, workspaceAccess, nil)
 }
 
 func validateAPIKeySurfaces(surfaces []auth.APIKeySurface) error {
@@ -1298,6 +1324,9 @@ func (s *Service) ValidateWebhookToken(ctx context.Context, dagName, token strin
 
 // AuthorizeWebhookRequestInput contains the credentials and signed content for a webhook request.
 type AuthorizeWebhookRequestInput struct {
+	// Webhooks holds the webhooks of the project the request reaches; nil
+	// means the service's own store.
+	Webhooks    auth.WebhookStore
 	DAGName     string
 	Token       string
 	Signature   string
@@ -1315,12 +1344,17 @@ type WebhookAuthorization struct {
 
 // AuthorizeWebhookRequest validates the request according to the webhook's auth mode.
 func (s *Service) AuthorizeWebhookRequest(ctx context.Context, input AuthorizeWebhookRequestInput) (*WebhookAuthorization, error) {
-	if s.webhookStore == nil {
+	store := input.Webhooks
+	if store == nil {
+		store = s.webhookStore
+	}
+	if store == nil {
 		return nil, ErrWebhookNotConfigured
 	}
 
-	webhook, err := s.GetWebhookByDAGName(ctx, input.DAGName)
+	webhook, err := store.GetByDAGName(ctx, input.DAGName)
 	if err != nil {
+		err = mapWebhookHMACCapabilityError(err)
 		if errors.Is(err, auth.ErrWebhookNotFound) {
 			return nil, ErrInvalidWebhookToken
 		}
@@ -1358,7 +1392,7 @@ func (s *Service) AuthorizeWebhookRequest(ctx context.Context, input AuthorizeWe
 		return nil, ErrInvalidWebhookAuthMode
 	}
 
-	if err := s.webhookStore.UpdateLastUsed(ctx, webhook.ID, webhookProfileTokenID(profileToken)); err != nil {
+	if err := store.UpdateLastUsed(ctx, webhook.ID, webhookProfileTokenID(profileToken)); err != nil {
 		slog.Error("failed to update webhook last used timestamp", "webhookID", webhook.ID, "error", err)
 	}
 

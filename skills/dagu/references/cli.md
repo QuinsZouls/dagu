@@ -19,17 +19,26 @@ Flags:
 - `--params/-p` — Parameters (key=value or positional)
 - `--name/-N` — Override DAG name
 - `--run-id/-r` — Custom run ID
-- `--from-run-id` — Historic dag-run ID to use as the template for a new run
+- `--from-run-id` — Historic dag-run ID to use as the template for a new run; the new run keeps its params and node list
 - `--only` — Run only this step (name or ID) in a new run of the current definition; repeatable. Other steps are recorded as skipped. Not with `--from-run-id`
-- `--outputs-from` — Finished run of the same DAG whose step outputs and work directory feed the `--only` steps (requires `--only`)
-- `--output` — Output of a step skipped by `--only`, as `<step>.<name>=<value>`; repeatable, takes precedence over `--outputs-from` (requires `--only`)
+- `--outputs-from` — Finished run of the same DAG whose work directory, and the outputs of the skipped steps that the `--only` steps depend on, feed the run (requires `--only`)
+- `--reuse-from` — Finished run of the same DAG whose unchanged steps this run reuses instead of running: a step whose definition, the steps it depends on, the parameters, the runtime profile, the base config, and the DAG's other settings are as they were, and that succeeded there, carries its outputs; the changed steps, the steps after them, and the steps sharing a browser (`browser.share`) with them run. Use it while editing a DAG to rerun only what an edit changed. When nothing changed, or nothing can be reused, every step runs and nothing is carried. Not combinable with `--only` and its output flags
+- `--output-from` — Run that gives the outputs of ONE skipped step, as `<step>=<run-id>`; repeatable, takes precedence over `--outputs-from` for that step (requires `--only`). The run must be a finished run of the same DAG, and the step must have succeeded there
+- `--output` — Deprecated: use `--output-from`. Output of a step skipped by `--only`, as `<step>.<name>=<value>`; repeatable, takes precedence over `--outputs-from` and `--output-from` (requires `--only`)
+- `--allow-changed` — Reuse the outputs of skipped steps that changed since the run they come from (the step, a step it depends on, the parameters, the runtime profile, the base config, or the top-level settings). Without it such a step is refused, and the error names what changed; the run records what changed for each step it reused anyway (requires `--only`)
 - `--labels` — Additional labels (comma-separated key=value or key-only)
 - `--tags` — Deprecated alias for `--labels`
 - `--default-working-dir` — Default working directory for DAGs without explicit workingDir
 - `--no-reuse` — Recompute reusable build steps while preserving staged, atomic publication
+- `--recursive-output` — Expand sub-DAG runs in the final summary tree, showing each child's steps and output inline. Failed sub-runs are expanded first; when a run has more sub-runs than the limits allow, the rest keep their reference line and a notice counts them. Not supported with a remote context
 - `--worker-id` — Worker ID executing this DAG run; auto-set in distributed mode and defaults to `local`
 - `--worker-label` — Worker label (`key=value`) this run requires, replacing the DAG's `worker_selector` for this run and kept with the run for retries; repeatable. Not with `--worker-id`
-- `--trigger-type` — Trigger source (`scheduler`, `manual`, `webhook`, `subdag`, `retry`, `catchup`); defaults to `manual`
+- `--node` — Node to narrow the run to, inventory or worker; repeatable. Steps with `nodes`, in the run and its child runs, run only on listed nodes; a step none of whose nodes is listed is skipped without blocking later steps, and the run fails with `no listed node was selected` when every such step is left without a node. A `node: required` DAG takes exactly one `--node` and runs bound to it; bound to a worker node, it runs on that worker. Each name must be a node; retries, `dagu restart`, and `--from-run-id` keep the list. Not with `--only` or `--from-run-id`
+- `--trigger-type` — Trigger source (`scheduler`, `manual`, `webhook`, `subdag`, `retry`, `catchup`, `restart`); defaults to `manual`
+
+A DAG with `restart_policy: always` or `unless-stopped` has one run at a time: while a run is active, `dagu start`, `dagu enqueue` and `dagu retry` are refused. With no active run they work, which is how a stopped service comes back.
+
+`dagu start` places a run as the start request and the scheduler do. A run of a DAG with `worker_selector`, a run with `--worker-label`, and every run under `default_execution_mode: distributed` goes to the coordinator, and a run bound to a worker node goes to that worker. `worker_selector: local` and `coordinator.enabled: false` keep any other run on the Dagu host. A run bound to a worker node always needs the coordinator: with `coordinator.enabled: false` it fails before it starts, and it never runs on the host. A dispatched run's command waits for the run to end, shows its progress as a local run's does, and exits as the run ended. Ctrl+C cancels the run on its worker. A Ctrl+C during the dispatch itself stops further retries and the fallback to other coordinators, and waits up to the request timeout (5 minutes) for the coordinator to answer the call in flight, so a run the coordinator took is cancelled too. A second Ctrl+C exits at once; a run the coordinator took may then keep running, and a `--only` run may stay queued. When no coordinator answers, the command fails (`no coordinators available`) and the run does not run on the host. With projects on, a run of a non-default project or of a library that the rules send to the coordinator fails before anything runs, since only the default project's runs are dispatched. `dagu exec`, `dagu retry` and `dagu restart` place runs the same way.
 
 ### dagu enqueue
 
@@ -46,11 +55,12 @@ Flags:
 - `--run-id/-r` — Custom run ID
 - `--queue/-u` — Override the DAG-level queue definition
 - `--worker-label` — Worker label (`key=value`) this run requires, replacing the DAG's `worker_selector` for this run and kept with the run so queued dispatch and retries route the same way; repeatable
+- `--node` — Node to narrow the run to, as for `dagu start`; repeatable, and the queued run keeps the list
 - `--labels` — Additional labels (comma-separated key=value or key-only)
 - `--tags` — Deprecated alias for `--labels`
 - `--default-working-dir` — Default working directory for DAGs without explicit workingDir
 - `--no-reuse` — Recompute reusable build steps when the queued run starts
-- `--trigger-type` — Trigger source (`scheduler`, `manual`, `webhook`, `subdag`, `retry`, `catchup`); defaults to `manual`
+- `--trigger-type` — Trigger source (`scheduler`, `manual`, `webhook`, `subdag`, `retry`, `catchup`, `restart`); defaults to `manual`
 
 ### dagu exec
 
@@ -79,9 +89,15 @@ Dequeue a DAG run from a queue (marks it as aborted): `dagu dequeue <queue-name>
 
 Stop an active DAG run: `dagu stop <dag-name> [--run-id/-r <id>]`
 
+With `--run-id`, a root run waiting for an approval or a human task ends as aborted without running its remaining steps.
+
 ### dagu restart
 
 Stop and restart a DAG run: `dagu restart <dag-name> [--run-id/-r <id>]`
+
+The command stops the run, on the host or on a worker, and starts the new run where `dagu start` would place it. When the new run goes to the coordinator, the command first checks that the coordinator answers, and the worker too for a run bound to a worker node, so a restart that cannot dispatch stops nothing.
+
+A DAG with `restart_policy: always` or `unless-stopped` is refused: the scheduler starts its runs, so stop the running run instead. With `unless-stopped`, the scheduler starts no run after a stop: start the DAG again with `dagu start`.
 
 ### dagu retry
 
@@ -92,6 +108,10 @@ dagu retry <dag> --run-id/-r <id> [--step <name>] [--downstream] [--bypass-preco
 ```
 
 `--step` retries only the selected step. Add `--downstream` to also reset every reachable descendant; unrelated branches keep their current status. `--downstream` requires `--step`. Add `--bypass-preconditions` to skip step precondition evaluation for this retry; it also requires `--step` and a local CLI context. DAG-level preconditions and lifecycle handlers still apply. With `--sub-run-id <child-id>`, the bypass also reaches the selected child retry, including children dispatched to workers.
+
+A retry goes where `dagu start` would place the run, so a retry of a run with a worker selector goes to the coordinator. A retry that resumes an agent session goes to the worker that holds it. A DAG that uses a global queue enqueues the retry instead, and the scheduler places it.
+
+A retried step with `nodes` runs again only on the nodes that did not succeed, keeping the nodes it last recorded, or matching its selector again when it has no readable records; see `nodes:` in the step types reference.
 
 ### dagu human-task complete
 
@@ -145,13 +165,71 @@ Dry-run a DAG without executing commands: `dagu dry [--params/-p] [--name/-N] [-
 
 For a build DAG, `--no-reuse` previews the decisions with manifest reuse disabled. Dry-run still creates no locks, staging files, manifests, or run history.
 
+### dagu test
+
+Run workflow tests: `dagu test [--run <regexp>] [--timeout 5m] [--format/-f text|json] [--keep] [--update] [<test file, DAG file, DAG name, or directory>...]`, or write a test file with `dagu test --init <dag file>` (below). With no argument, it runs every test file under the DAGs directory. A DAG file runs the test files beside it: `dagu test release.yaml` runs `release.test.yaml` and `release.test.yml`, whichever exist, and exits 2 with `release.yaml has no test file; write one with: dagu test --init release.yaml` when neither does. An argument that is not an existing path is a DAG name, resolved as `dagu start` resolves it (`dagu test release` runs the test files of `release.yaml` in the DAGs directory); an existing path wins. Every flag applies to the selected test files as usual. `--run` selects cases by name (RE2, matches anywhere). `--format json` prints one JSON object, `{"cases":[...]}`, once every case has ended. `--keep` keeps each case's temporary directory, with its logs and redirect files, and prints its path.
+
+A test file sits beside its DAG and ends in `.test.yaml` or `.test.yml`: `release.test.yaml` tests `release.yaml`, or set `dag:` to another file. A file named that way is never a DAG, so never name a DAG `*.test.yaml`: the scheduler and server warn at startup about such a file that holds `steps` and no `cases`, and `dagu test` reports it as invalid, both suggesting a rename such as `smoke-test.yaml`. Each case runs the unchanged DAG through the real runner in a temporary directory, with step actions replaced by mocks. Every step whose action has side effects must be mocked, listed under `real`, or covered by `default_mock`; otherwise the case is invalid and nothing runs. Only `router.route`, `outputs.write`, `log.write`, and `noop` run for real unmocked. Retry and repeat intervals are not waited for, except by steps in `real`. A step or handler in `real` that starts a child run, such as `dag.run` or `parallel`, runs its child in the case. The child takes no mocks, so any step or source of it that a case would have to handle makes the case invalid; mock the parent step instead.
+
+```yaml
+# release.test.yaml
+mocks:
+  build:
+    outputs:
+      image_tag: v1.2.3   # a step that declares outputs gets all of them
+  deploy: {}              # {} succeeds with no output
+cases:
+  - name: a failed build stops the deploy
+    mocks:
+      build:
+        results:          # one result per execution: attempt, retry, or repeat
+          - exit_code: 1
+    expect:
+      status: failed
+      steps:
+        build: failed
+        deploy:
+          status: aborted
+          attempts: 0
+```
+
+A mock also takes `stdout`, `stderr`, `precondition: met|not_met` for preconditions that run a command, `condition` per result for a command-check repeat condition, and `review: {decision: approve|reject, values: {...}}` for `human.task` and approval steps. A case can set `params`, `env`, `secrets` (needed only with a `real` step), `trigger`, `scheduled_at`, and `precondition` for DAG-level preconditions. Name a handler as `handler_on.failure`.
+
+`expect` checks the run's `status` and `attempts` (DAG-level `retry_policy` retries count), and per step `status`, `attempts` (executions in every run attempt), `outputs`, and `stdout`/`stderr` with `contains` and `matches` (RE2) on the step's last execution. A text output matches a string exactly; a `type: json` output, or any expected value that is not a string, matches when each listed key matches, recursively, with arrays and scalars exact. `notifications: [{kind: mail_on.failure, to: [oncall@example.com]}]` compares the mail the run would have sent in any order (`kind`, optional `step` and `to`); `[]` asserts none.
+
+`called_with` checks what a step's last execution was called with, as Dagu resolved it from params, upstream outputs, env, and secrets, for mocked and real steps alike. `run` is the resolved command or script text of a `run` step (list-form commands joined by line breaks), as in a real run: `${steps.<id>.outputs.<name>}`, `${params.<name>}`, and `${env.<name>}` resolve, while `$NAME` and `${NAME}` stay for the shell, except where Spec 006 has Dagu resolve them, such as inside a single-quoted span (`'{"t":"${TOKEN}"}'`). A string matches exactly, or use `contains`/`matches`. `with` holds the resolved inputs of an `action` step as written under `with` (for a custom action, the inputs passed to it): listed keys only, by the output rule. `env` checks listed variables by exact text; it holds the DAG's and the step's `env`, secrets, and only the host variables Dagu passes to steps (its fixed allowlist, such as `PATH` and `HOME`, plus `env_passthrough` and `env_passthrough_prefixes`), so another host variable is not set. A secret compares as its placeholder `<secret:NAME>` when no step is real, and the report masks it. The report also masks host values (below). A step with no execution fails it (`step deploy called_with: expected a call, got none`); `run` on an action step, `with` on a `run` step, or `called_with` on a `human.task`, `foreach`, or `nodes` step makes the case invalid.
+
+```yaml
+    expect:
+      steps:
+        deploy:
+          called_with:
+            run: ./deploy.sh "v1.2.3"   # ${steps.build.outputs.image_tag} resolved
+            env:
+              IMAGE_TAG: v1.2.3
+        notify:
+          called_with:
+            with:
+              channel: "#releases"
+```
+
+The report prints `PASS`, `FAIL`, or `INVALID` per case, every failed assertion, and the unhandled sources of an invalid case. An invalid case ends with `fix, ready to paste:`, the `params`, `precondition`, and `mocks` that handle every listed source, and `fix for the test file, ready to paste:` for missing `secrets` (`fix` and `file_fix` in JSON); paste them into the case and the test file. Under each case that ran, it lists the steps that took the default mock, the waits approved automatically, and the notifications the run would have sent (`default_mocked`, `auto_approved`, and `notifications` in JSON). Exit status: 0 all passed, 1 a case failed, 2 a file or case is invalid.
+
+Start a test file with `dagu test --init [--timeout 5m] <dag file>`: it writes `<name>.test.yaml` (or `.test.yml`) beside the DAG, with the mocks and params the fix would print and one case, `initial`, whose `expect` holds the run status, each step's and handler's status (with `attempts` when above 1), and any notifications of a run with those mocks, then prints the file's path. It never replaces a test file, and exits 2 for a test file, a non-DAG argument, more than one argument, or `--update`, `--run`, `--keep`, or `--format json`. When the case is still invalid (such as a form value marked `# replace with a value the form accepts`) or its run does not finish, the file expects `status: succeeded`, which no run observed, the case's report follows the path, and the exit status is 2 or 1. Edit the written case into the scenarios you want to test.
+
+After a change in behavior, `dagu test --update [<test file, DAG file, DAG name, or directory>...]` runs the selected cases (`--run`, `--timeout`, `--keep`, and `--format` apply) and rewrites each `expect` from its run; review the result as a diff. An asserted `status`, `attempts`, output value (only the listed keys of an object), `notifications` list, or `called_with` value (a `run` string, listed `with` keys, listed `env` names) that does not hold takes the run's value, and a step or handler without an assertion gains its status (with `attempts` when above 1) after the last step entry; `called_with` is never added. It never removes an assertion: `stdout`/`stderr` and `called_with.run` `contains` and `matches` stay as written and still fail, as do an output the step did not publish and a `called_with` input or variable the call lacked. It also keeps values from the host out, as best effort by value: a part that a shell-style operator takes from a host value, such as `${HOST_TOKEN#Bearer }`, is not matched, so keep credentials in DAG `secrets` and pin other values under the case's `env`. A host value is the value of a variable the run read from the host, such as `HOST_TOKEN` in a DAG `env` entry `TOKEN: ${HOST_TOKEN}`, or one that `env_passthrough` or `env_passthrough_prefixes` passes to steps; the variables Dagu always passes (`PATH`, `HOME`, `DAGU_*`, `DAG_*`, `LC_*`, `KUBERNETES_*`, and the rest of its allowlist) are not. Each string and number in a JSON host value counts too, in every text a number takes (`7.36491e5` also as `736491`), so a member taken by a JSON path or by an object's listed keys stays out; a host value or part shorter than 4 characters, such as `us` or `482`, counts only where a value or member equals it, not inside text such as `us-east-1`, and booleans do not count. Only the listed keys of an object that hold a host value stay; its other changed keys are written. An output, `run`, `with` input, or variable whose run value holds a host value stays as written, as do `notifications` whose sent recipients hold one, and so does a `called_with` variable the step takes straight from the host, `HOME` included. Each still fails, with host values masked as `*******` in failed output and `called_with` values in the text and JSON reports, and gets a line such as `step deploy called_with.env.TOKEN: kept, it holds the value of host variable HOST_TOKEN; set TOKEN under env` (`update_kept` in JSON, with `step`, `field`, `variables`, and `env`). Set the named variables under the case's `env` to pin them (a variable Dagu always passes, such as `PATH`, is named only when its own value is the host value); an entry built from another, such as `AUTH: Bearer ${TOKEN}`, keeps the value it resolved at load, so the line names it too. Only the changed text is rewritten, so comments and other cases stay. Invalid cases, runs that do not finish, cases written in flow style, and cases that use YAML anchors, aliases, or merge keys keep their `expect`; a flow-style `expect` or list inside a block case is fine. Each rewrite is read back first, and a case whose new text would not read back as the run's facts keeps its `expect` too. Each case's report ends with `expect updated`, `expect unchanged`, or `expect kept: <reason>` (`update` in JSON), and the exit status is that of the rewritten cases. One exception: a test file edited while its cases ran is left unwritten, the other files still run, and the command exits 1 (2 when a case or file is invalid) with an error naming that file, even when its rewritten cases would pass.
+
+`dagu schema test` prints the JSON Schema of test files. Save it with `dagu schema test > workflow-test.schema.json` and map it to `*.test.yaml` and `*.test.yml` in an editor's YAML schema settings to validate and complete test files.
+
 ### dagu validate
 
 Validate DAG YAML without executing: `dagu validate <dag>`
 
 ### dagu status
 
-Show DAG run status: `dagu status <dag-name> [--run-id/-r <id>] [--sub-run-id/-s <id>]`
+Show DAG run status: `dagu status <dag-name> [--run-id/-r <id>] [--sub-run-id/-s <id>] [--recursive-output]`
+
+- `--recursive-output` — Expand sub-DAG runs in the status tree, showing each child's steps and output inline, for local and remote contexts. Up to 5 levels, 20 failed and 30 other sub-runs are expanded, failed ones first; the rest keep their reference line and a notice counts them, with the `dagu status --sub-run-id` command to inspect one
 
 ### dagu history
 
@@ -168,7 +246,7 @@ Flags:
 - `--last` — Relative time period (e.g. `7d`, `24h`, `1w`). Cannot combine with `--from`/`--to`
 - `--status` — Filter by status: `running`, `succeeded`, `failed`, `aborted`, `queued`, `waiting`, `rejected`, `not_started`, `partially_succeeded`
 - `--run-id` — Filter by run ID (partial match supported)
-- `--labels` — Filter by labels (comma-separated key=value or key-only, AND logic)
+- `--labels` — Filter by labels, comma-separated with AND logic: `key`, `key=value`, globs with `*` and `?`, and `!` to negate any term (e.g., `env=prod,!canary`). An invalid term is an error
 - `--tags` — Deprecated alias for `--labels`
 - `--format/-f` — Output format: `table` (default), `json`, `csv`
 - `--limit/-l` — Max results (default 100, max 1000)
@@ -188,6 +266,7 @@ dagu ls [flags] [pattern]
 Flags:
 
 - `--next/-n` — Show next scheduled run time
+- `--local-time` — Show next scheduled run time in the configured timezone instead of UTC (with `--next`)
 - `--last/-l` — Show last run status and time
 - `--history/-H` — Show a compact recent-history summary
 - `--sort-last/-t` — Sort by last run time, newest first
@@ -219,7 +298,7 @@ dagu browser cache clear <dag> [--step <id>]
 
 ### dagu browser session
 
-Work a site in a browser kept open between commands, then turn what worked into a `browser.run` step. Each `do` runs one operation, read from stdin in the form of a `with.do` item, exactly as a step would, and reports what it did, the actions an act performed, what an extract read, and the page next with its outline. `describe` outlines the page without a model: fields with their labels, selects with their options, file inputs, buttons, links with their addresses, tables and lists, each element with an ID that `do` can act on without a model: `{"click": ID}`, `{"type": {"into": ID, "text": TEXT}}`, `{"select": {"in": ID, "option": OPTION}}`, kept as the act a step writes, and `{"upload": {"into": ID, "files": PATHS}}`, kept as the upload into that element in words, each with its recording. An upload's relative paths are under the current directory, and the exported step uploads the same files until you point `files` at what each run uploads. `export` builds the step from the operations that succeeded and writes their act and upload recordings to the step's replay cache, so its first run on this host replays them without a model request. Variable values go on stdin under `variables`; `{"env": NAME}` is read from the environment on every command and masked, a plain string serves one command. Every command prints one JSON object; a failure prints `{"error": {"code", "message"}}` and exits 1. When the site refused the page, with a bot check or a 403 or 429, `open`, `do`, and `describe` report `refused: {host, status, bot_check, message}`, and the error of an operation that failed on it ends with the message. A session closes its browser when idle past `--idle-timeout` (default `30m`); its history can be exported for a day after. `close --keep` ends it the same way at once, freeing its profile for a step.
+Work a site in a browser kept open between commands, then turn what worked into a `browser.run` step. Each `do` runs one operation, read from stdin in the form of a `with.do` item, exactly as a step would, and reports what it did, the actions an act performed, what an extract read, and the page next with its outline. `describe` outlines the page without a model: fields with their labels (a field the page labels only by the cell before it in a table row takes that cell's text, numbered in order when fields of one kind share the cell, else its `name` or `id` attribute), selects with their options, file inputs, buttons, links with their addresses, tables and lists, each element with an ID that `do` can act on without a model: `{"click": ID}`, `{"type": {"into": ID, "text": TEXT}}`, `{"select": {"in": ID, "option": OPTION}}`, kept as the act a step writes, and `{"upload": {"into": ID, "files": PATHS}}`, kept as the upload into that element in words, each with its recording. An upload's relative paths are under the current directory, and the exported step uploads the same files until you point `files` at what each run uploads. `export` builds the step from the operations that succeeded and writes their act and upload recordings to the step's replay cache, so its first run on this host replays them without a model request. Variable values go on stdin under `variables`; `{"env": NAME}` is read from the environment on every command and masked, a plain string serves one command. Every command prints one JSON object; a failure prints `{"error": {"code", "message"}}` and exits 1. When the site refused the page, with a bot check or a 403 or 429, `open`, `do`, and `describe` report `refused: {host, status, bot_check, message}`, and the error of an operation that failed on it ends with the message. A session closes its browser when idle past `--idle-timeout` (default `30m`); its history can be exported for a day after. `close --keep` ends it the same way at once, freeing its profile for a step.
 
 ```sh
 dagu browser session open [URL] [--provider P --model M | --llm '<llm block>'] [--profile N] [--headed] [--viewport WxH] [--allowed-domain D]... [--idle-timeout 30m]
@@ -242,7 +321,7 @@ dagu computer check [--format json]
 
 ### dagu computer elements
 
-List the accessible elements of the window in front on macOS (with the Accessibility permission) or 64-bit Windows: each with `role`, `name`, `id`, `value`, `label`, `bounds` in display pixels, `window`, and `path` from the window down. `--at-pointer` reports the element under the pointer after `--after`; `--watch` reports it whenever it changes, one JSON object per line, until stdin closes; `--match` reports the elements a selector matches and succeeds only on exactly one, with `-` reading the selector from stdin. A selector is JSON with `role` and `name`, `id`, or `near` (`{label, side}`), optionally `app`, `window`, `in`, and `nth`; names take `*`. `--format json` prints one object; a failure prints `{"error": {"code", "message"}}` and exits 1, with `invalid_input`, `unsupported`, `load_failed`, `no_elements`, `not_found`, `ambiguous`, `failed`, or a `check` problem code.
+List the accessible elements of the window in front on macOS (with the Accessibility permission) or 64-bit Windows: each with `role`, `name`, `id`, `value`, `placeholder` (the hint an empty field shows, on macOS), `label`, `bounds` in display pixels, `window`, and `path` from the window down. `--at-pointer` reports the element under the pointer after `--after`; `--watch` reports it whenever it changes, one JSON object per line, until stdin closes; `--match` reports the elements a selector matches and succeeds only on exactly one, with `-` reading the selector from stdin. A selector is JSON with `role` and `name`, `id`, or `near` (`{label, side}`), optionally `app`, `window`, `in`, and `nth`; names take `*`. `--format json` prints one object; a failure prints `{"error": {"code", "message"}}` and exits 1, with `invalid_input`, `unsupported`, `load_failed`, `no_elements`, `not_found`, `ambiguous`, `failed`, or a `check` problem code.
 
 ```sh
 dagu computer elements [--format json] [--limit N] [--at-pointer [--after 3s] | --watch | --match '<selector JSON>' | --match -]
@@ -258,7 +337,7 @@ dagu computer cache clear <dag> [--step <id> [--op <position>]]
 
 ### dagu computer cache show
 
-Show what a DAG's computer steps recorded on this host in the form a step pins it, to review and write into the step's `recorded` or `fields` so every device of that system runs it with no model. Without `--step`, every step is shown; `--op` keeps one task, counted from 1. A task recorded under several instructions or parameters shows each, newest first. An act with an action that has no pinned form, such as a drag, a click where no element could be read, or one near an element's edge, lists each such action and why instead of steps. `--format json` prints `{operations}`, each with `step`, `op`, `kind`, `system`, `saved_at`, and `recorded`, `fields`, or `unpinnable` (`turn`, `action`, `code`, `reason`).
+Show what a DAG's computer steps recorded on this host in the form a step pins it, to review and write into the step's `recorded` or `fields` so every device of that system runs it with no model. Without `--step`, every step is shown; `--op` keeps one task, counted from 1. A task recorded under several instructions or parameters shows each, newest first. An act with an action that has no pinned form, such as a drag, a click where no element could be read, or one near an element's edge, lists each such action and why instead of steps. An act whose actions never used a variable its task names, as one recorded where a field already showed the value, says so in a comment above its steps, since pinned they leave that field as each run finds it; one recorded by an older version, which did not note them, says to check its steps. `--format json` prints `{operations}`, each with `step`, `op`, `kind`, `system`, `saved_at`, `assumes` (those variables), `assumes_unknown` (recorded before they were noted), and `recorded`, `fields`, or `unpinnable` (`turn`, `action`, `code`, `reason`).
 
 ```sh
 dagu computer cache show <dag> [--step <id> [--op <position>]] [--format json]
@@ -320,19 +399,21 @@ Flags:
 Show JSON schema documentation. Use a dot-separated path to drill into nested sections.
 
 ```sh
-dagu schema <dag|config> [path]
+dagu schema <dag|config|calendar|test> [path]
 ```
 
 Examples:
 
-- `dagu schema dag` — All DAG root-level fields
-- `dagu schema dag steps` — Step definition structure
-- `dagu schema dag steps.container` — Container configuration
-- `dagu schema dag steps.retry_policy` — Retry policy fields
-- `dagu schema dag steps.harness` — Harness step configuration
-- `dagu schema dag handler_on` — Lifecycle event hooks
-- `dagu schema config` — All config root-level fields
-- `dagu schema config auth` — Authentication configuration
+- `dagu schema dag`: All DAG root-level fields
+- `dagu schema dag steps`: Step definition structure
+- `dagu schema dag steps.container`: Container configuration
+- `dagu schema dag steps.retry_policy`: Retry policy fields
+- `dagu schema dag steps.harness`: Harness step configuration
+- `dagu schema dag handler_on`: Lifecycle event hooks
+- `dagu schema config`: All config root-level fields
+- `dagu schema config auth`: Authentication configuration
+- `dagu schema test`: All workflow test file root-level fields
+- `dagu schema test cases.expect`: Assertions of a test case
 
 ### dagu config
 
@@ -342,7 +423,53 @@ Show resolved configuration paths.
 dagu config
 ```
 
+### dagu nodes
+
+Work with nodes: the hosts of node inventories, named lists of SSH hosts with labels stored as JSON records, and the workers that set `worker.id` (Spec 088). Every subcommand also runs against a remote context (`--context`), through the server's API, with the same output; `add` and `test` then connect from the server, and a remote `add` needs a `--key` path the server can read: absolute, or starting with `~` or `$`.
+
+```sh
+dagu nodes list [--labels <selector>] [--inventory <name|id>] [--format/-f table|json]
+dagu nodes show <name> [--format/-f table|json]
+dagu nodes add <name> --host <host> [--inventory <name|id>] [--port N] [--user U] [--key <path>|--key-secret <ref>] [--password-secret <ref>] [--passphrase-secret <ref>] [--bastion <node>] [--labels a,b] [--description <text>] [--no-test]
+dagu nodes remove <name>
+dagu nodes forget <name>
+dagu nodes test [<name>...] [--labels <selector>]
+dagu nodes import <file> [--replace] [--dry-run]
+dagu nodes export [--inventory <name|id>]
+```
+
+- `list` — Nodes the selector matches, in name order, with each inventory's defaults applied; every node without `--labels`. The selector takes the terms of `dagu history --labels`. The table's `KIND` is `ssh` or `worker`. Disabled nodes are listed with status `disabled`. Worker nodes have inventory `-` and status `online` or `offline`, and are left out with `--inventory`; JSON gives them `kind`, `host`, `labels`, `online`, and `last_seen_at`. A worker whose ID names an inventory node is not a node, and `list` says so on stderr
+- `show` — One node with its inventory, labels, and connection settings. The name is compared without case
+- `add` — Adds a new node; a name the inventory already holds is refused, before any test. It first tests the connection (host key, authentication, `true`); when the host key is unknown it shows the fingerprint and asks, then tests again with that key accepted and saves the node and trusts the key only if that test passes. A node whose test fails is not added unless `--no-test`. `--inventory` may be left out when there is one inventory
+- `remove` — Removes a node. Removing, renaming, or adding a node forgets the host key trusted for that name, so the next host of that name is trusted again
+- `forget` — Forgets an offline worker node until its worker connects again; refused while the worker is online and for an inventory node. Remotely it needs the admin role
+- `test` — Tests the named nodes, the nodes `--labels` selects, or every node: host key, authentication, `true`, printing each result as it ends. It lists unknown keys and asks once before it trusts them, and lists changed keys with the trusted and presented fingerprints and asks again before it replaces them. It then tests again the nodes a trusted key stopped. Fails when any node fails its last test. A key that differs only from the node's `host_key` is not offered; fix `host_key` in the inventory
+- `import` — Reads a JSON array of inventories. A new name is created; an existing name is refused unless `--replace`, which replaces it and keeps its ID. When any inventory breaks a rule, nothing is stored and every broken rule is listed. `--dry-run` only checks. A record that sets `id` is refused
+- `export` — Prints inventories as a JSON array without IDs, which `import` reads back unchanged
+- `--inventory` — Names an inventory by ID, or by name compared without case
+- Credentials appear as `{"secret": <ref>}` or `{"file": <path>}`, never as values; `password` and `passphrase` take only secret refs
+
+### dagu connection
+
+Add and manage connections: named OAuth sign-ins, such as a Google Workspace account, that a workspace's DAGs name from `mcp.call` (Spec 107). `connections` is an alias. Every subcommand calls the server's REST API: a remote context's server, or, with the local context, the server this host's configuration describes (`localhost` when it binds every address), which must be running; with builtin auth, the local context has no API key, so use a remote context. No command prints a client secret, refresh token, or access token.
+
+```sh
+dagu connection add google [<name>] --services gmail,calendar:write [--agent] [--app <id|name> | --client-file <file>] [--no-browser] [--workspace <name>]
+dagu connection reconnect <name> [--no-browser] [--workspace <name>]
+dagu connection test <name> [--workspace <name>]
+dagu connection remove <name> [--yes/-y] [--workspace <name>]
+```
+
+- `add google` — Creates the connection on an OAuth app and signs in its account. `--app` names an app an admin registered; `--client-file` registers Google's client JSON as a new app named after the connection, which needs admin. Without either, it uses the one Google app whose agent flag matches `--agent`, or asks. `--agent` is for AI agents through `mcp.call`: Google requires a separate client with its agent setting. Without a name or `--services` it asks on a terminal, and fails without one
+- Sign-in: a web client uses the mode the server picks, the server callback; a desktop client uses a listener on `127.0.0.1` when a browser opens on this host, else paste mode, where the person pastes the address the browser lands on (read without echo). `--no-browser`, and SSH, print the URL instead of opening it. Before consent it prints the redirect URI to register in the client and the client ID a Workspace admin may have to trust. It then waits, asks to confirm the account, warns about another connection of the workspace on the same account and client, and prints each service with its access and check. Ctrl-C, or a failure, at any point before the confirm cancels the session. The cancel discards the unconfirmed tokens; when it cannot reach the server, the tokens stay until a later sign-in or remove touches the session, and the CLI names the command to run. While the server is unreachable for a moment, the CLI says so once and keeps waiting until the 10-minute session ends. A new connection whose sign-in fails stays `pending`. Hints for the next command keep `--workspace` and `--context`
+- `reconnect` — Signs the account in again; the previous tokens stay live until the confirm. It expects the account the connection holds, so the same account is confirmed without asking, and its services are then tested
+- `test` — Probes each service with the live token; fails when any service fails
+- `remove` — Removes the connection with its tokens and revokes its refresh token, unless another connection on the server holds the same account and client. Connections on other servers that use the same client, for Google any client of the same Google Cloud project, may lose access. Asks first; without a terminal it needs `--yes`
+- `--workspace` — The workspace that owns the connection; default `global`, the connections of DAGs without a workspace label
+
 ## Server & Scheduling
+
+To operate a running server (MCP, REST, remote contexts), see `server-operations.md`.
 
 ### dagu start-all
 
@@ -378,11 +505,33 @@ Start gRPC coordinator: `dagu coordinator [--coordinator.host/-H <host>] [--coor
 
 ### dagu worker
 
-Start distributed worker: `dagu worker --worker.coordinators <host:port,...> [--worker.id/-w <id>] [--worker.max-active-runs/-m <n>] [--worker.labels/-l <k=v,...>] [--peer.*]`. Coordinator addresses are required. Every worker advertises immutable `os` and `arch` platform labels in addition to configured labels.
+Start distributed worker: `dagu worker --worker.coordinators <host:port,...> [--worker.id/-w <id>] [--worker.max-active-runs/-m <n>] [--worker.labels/-l <k=v,...>] [--worker.invite <invite>] [--peer.*]`. Coordinator addresses are required. Every worker advertises immutable `os` and `arch` platform labels in addition to configured labels. `worker.labels` takes a comma-separated string, a list of `key=value` entries, or a map. Worker labels follow the DAG label rules: keys and values are lowercased, a label with no value (`gpu`) is kept, and a worker with an invalid label, or with one key given twice in different case, does not start and names the label. `worker_selector` and `--worker-label` match worker labels without case. A worker whose `worker.id` is a valid node name (a letter or digit, then letters, digits, `-`, `_`, or `.`) is a node of kind `worker` that `dagu nodes list` shows with its labels, `online` or `offline` with its last-seen time; without `worker.id` it gets a new `hostname@pid` ID on every start and is not a node.
+
+A worker on another host joins with `worker.invite` (`--worker.invite`, `DAGU_WORKER_INVITE`), an invite from **Add worker** on System Status or `dagu worker invite`. It checks the coordinator against the CA the invite names, enrolls for its own worker certificate, and from then on connects over built-in TLS with it, with no `peer.ca_cert_file` or `peer.token`. A restart reuses the certificate, so it does not use up a single-use invite. One worker uses one data directory, and a single-use invite needs a writable one. The coordinator must serve built-in TLS (no `peer.cert_file`/`peer.key_file`) and listen on an address other hosts reach (`coordinator.host: 0.0.0.0`, port published and open). `worker.invite` with `peer.insecure: true`, own certificate settings, `peer.skip_tls_verify: true`, or a `peer.ca_cert_file` of another CA exits at start. A worker removed from System Status (**Remove**) stops its runs and exits with `This worker was removed from the coordinator`; it joins again only with a new invite.
+
+`dagu worker --check` loads the worker's configuration, dials each coordinator the worker would use, and prints `Transport`, `Reachable`, `Handshake`, `Credential` (the client certificate and where the peer token comes from, never the token), and `Coordinator answered`; an invite worker also gets `Invite pin`. It registers no worker and takes no task. Exits 0 when every coordinator passes, 1 otherwise. Use it on the worker host when a worker does not connect or join.
+
+### dagu worker invite
+
+Create an invite and print the command to run on the worker host. Needs the coordinator's peer token: run it on a host that shares the coordinator's data directory, or with the same `peer.token`. It checks first that each coordinator can accept workers from other hosts; otherwise it prints the change to make on stderr, creates no invite, and exits 1. The invite appears only in this output; never log or store it.
+
+```sh
+dagu worker invite --address <host:port> [--reusable] [--expires <duration>]
+```
+
+`--address` is the address workers dial, not `localhost`, a loopback or unspecified address, or a container ID. Without `--reusable` the invite is single use and expires after 24 hours; a reusable invite has no expiry unless `--expires` is given. REST (admin): `GET /api/v1/workers/join-readiness`, `POST /api/v1/workers/invites` `{"reusable", "expiresIn", "address"}`, `GET /api/v1/workers/invites`, `DELETE /api/v1/workers/invites/{id}`.
+
+### dagu peer init
+
+Write a peer CA certificate, its key, and a peer token into `<dir>` and print their paths, for coordinators that share one CA, as in the Helm chart's `peer.existingCASecret`. Give coordinators the certificate as `peer.ca_cert_file`, the key as `peer.ca_key_file`, and the token as `peer.token`; give other processes the certificate and the token. Writes nothing and exits 1 when any of the files exists.
+
+```sh
+dagu peer init --out <dir>
+```
 
 ## Git Sync
 
-`dagu sync <subcommand>` — Git sync for workflows, Wiki content, and supporting files.
+`dagu sync <subcommand>` — Git sync for workflows, Wiki content, calendars, and supporting files.
 
 | Subcommand | Description |
 | ---------- | ----------- |

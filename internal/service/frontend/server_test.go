@@ -12,6 +12,8 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/fstest"
@@ -22,10 +24,12 @@ import (
 	"github.com/stretchr/testify/require"
 	"golang.org/x/oauth2"
 
+	openapiv1 "github.com/dagucloud/dagu/v2/api/v1"
 	authmodel "github.com/dagucloud/dagu/v2/internal/auth"
 	"github.com/dagucloud/dagu/v2/internal/cmn/config"
 	"github.com/dagucloud/dagu/v2/internal/cmn/crypto"
 	"github.com/dagucloud/dagu/v2/internal/cmn/fileutil"
+	cmnschema "github.com/dagucloud/dagu/v2/internal/cmn/schema"
 	"github.com/dagucloud/dagu/v2/internal/eventstore"
 	"github.com/dagucloud/dagu/v2/internal/persis"
 	persisfile "github.com/dagucloud/dagu/v2/internal/persis/file"
@@ -36,6 +40,7 @@ import (
 	apiv1 "github.com/dagucloud/dagu/v2/internal/service/frontend/api/v1"
 	frontendauth "github.com/dagucloud/dagu/v2/internal/service/frontend/auth"
 	"github.com/dagucloud/dagu/v2/internal/service/frontend/sse"
+	"github.com/dagucloud/dagu/v2/internal/testutil"
 	"github.com/dagucloud/dagu/v2/internal/upgrade"
 )
 
@@ -91,6 +96,12 @@ func TestRegisterDedicatedSSEFetchersUsesEventStoreInvalidationForRunTopics(t *t
 			topicType:  sse.TopicTypeSubDAGRun,
 			topic:      "subdagrun:test/run-1/sub-1",
 			identifier: "test/run-1/sub-1",
+		},
+		{
+			name:       "dag details",
+			topicType:  sse.TopicTypeDAG,
+			topic:      "dag:test.yaml",
+			identifier: "test.yaml",
 		},
 		{
 			name:       "dag history",
@@ -178,6 +189,76 @@ func TestRegisterDedicatedSSEFetchersUsesEventStoreInvalidationForRunTopics(t *t
 			}, time.Second, 10*time.Millisecond)
 		})
 	}
+}
+
+// The service DAG list is built to stay the same while its DAGs keep running,
+// so a wake that finds it unchanged sends nothing.
+func TestServiceDAGsStreamSendsOnlyChanges(t *testing.T) {
+	t.Parallel()
+
+	mux := sse.NewMultiplexer(sse.StreamConfig{HeartbeatInterval: time.Hour}, nil)
+	t.Cleanup(mux.Shutdown)
+
+	srv := &Server{
+		apiV1:        &apiv1.API{},
+		eventService: eventstore.New(nil),
+		appStream:    testAppStream(t),
+	}
+	srv.registerDedicatedSSEFetchers(mux)
+
+	var fetches atomic.Int64
+	mux.RegisterFetcher(sse.TopicTypeServiceDAGs, func(context.Context, string) (any, error) {
+		fetches.Add(1)
+		return map[string]any{"state": "steady-list"}, nil
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	stream := &lockedStream{header: http.Header{}}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		req := httptest.NewRequest(
+			http.MethodGet,
+			"/api/v1/events/stream?topic="+url.QueryEscape("servicedags:"),
+			nil,
+		).WithContext(ctx)
+		sse.NewMultiplexHandler(mux, nil).HandleStream(stream, req)
+	}()
+
+	require.Eventually(t, func() bool { return stream.count("steady-list") == 1 }, time.Second, 10*time.Millisecond)
+	mux.WakeTopic(sse.TopicTypeServiceDAGs, "")
+	require.Eventually(t, func() bool { return fetches.Load() == 2 }, 3*time.Second, 10*time.Millisecond)
+	require.Never(t, func() bool { return stream.count("steady-list") > 1 }, 200*time.Millisecond, 20*time.Millisecond)
+
+	cancel()
+	<-done
+}
+
+// lockedStream records what a stream writes, so a test can read it while the
+// stream is still open.
+type lockedStream struct {
+	mu     sync.Mutex
+	header http.Header
+	body   strings.Builder
+}
+
+func (s *lockedStream) Header() http.Header { return s.header }
+
+func (s *lockedStream) WriteHeader(int) {}
+
+func (s *lockedStream) Flush() {}
+
+func (s *lockedStream) Write(data []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.body.Write(data)
+}
+
+func (s *lockedStream) count(text string) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return strings.Count(s.body.String(), text)
 }
 
 func TestRegisterDedicatedSSEFetchersKeepsDAGsListPollingWithoutAppStream(t *testing.T) {
@@ -341,7 +422,7 @@ steps:
 }
 
 // TestSchedulerStateWake verifies durable scheduler projection changes refresh
-// DAG-list SSE while checkpoint-only writes stay silent.
+// DAG-list and DAG details SSE while checkpoint-only writes stay silent.
 func TestSchedulerStateWake(t *testing.T) {
 	t.Parallel()
 
@@ -372,10 +453,15 @@ func TestSchedulerStateWake(t *testing.T) {
 		}
 	})
 
-	var fetches atomic.Int64
+	var listFetches, dagFetches atomic.Int64
 	srv.sseMultiplexer.RegisterFetcher(sse.TopicTypeDAGsList, func(context.Context, string) (any, error) {
 		return map[string]any{
-			"fetches": fetches.Add(1),
+			"fetches": listFetches.Add(1),
+		}, nil
+	})
+	srv.sseMultiplexer.RegisterFetcher(sse.TopicTypeDAG, func(context.Context, string) (any, error) {
+		return map[string]any{
+			"fetches": dagFetches.Add(1),
 		}, nil
 	})
 
@@ -388,14 +474,15 @@ func TestSchedulerStateWake(t *testing.T) {
 		defer close(done)
 		req := httptest.NewRequest(
 			http.MethodGet,
-			"/api/v1/events/stream?topic="+url.QueryEscape("dagslist:page=1&perPage=100"),
+			"/api/v1/events/stream?topic="+url.QueryEscape("dagslist:page=1&perPage=100")+
+				"&topic="+url.QueryEscape("dag:test.yaml"),
 			nil,
 		).WithContext(ctx)
 		handler.HandleStream(httptest.NewRecorder(), req)
 	}()
 
 	require.Eventually(t, func() bool {
-		return fetches.Load() == 1
+		return listFetches.Load() == 1 && dagFetches.Load() == 1
 	}, time.Second, 10*time.Millisecond)
 
 	require.NoError(t, fileutil.WriteFileAtomic(
@@ -404,7 +491,7 @@ func TestSchedulerStateWake(t *testing.T) {
 		0600,
 	))
 	require.Never(t, func() bool {
-		return fetches.Load() > 1
+		return listFetches.Load() > 1 || dagFetches.Load() > 1
 	}, 500*time.Millisecond, 20*time.Millisecond)
 
 	require.NoError(t, fileutil.WriteFileAtomic(
@@ -413,7 +500,7 @@ func TestSchedulerStateWake(t *testing.T) {
 		0600,
 	))
 	require.Eventually(t, func() bool {
-		return fetches.Load() == 2
+		return listFetches.Load() == 2 && dagFetches.Load() == 2
 	}, 3*time.Second, 20*time.Millisecond)
 
 	cancel()
@@ -478,6 +565,24 @@ func TestAssetRouteCachesCurrentVersionedMainBundle(t *testing.T) {
 
 	assert.Equal(t, http.StatusOK, recorder.Code)
 	assert.Equal(t, "max-age=31536000, immutable", recorder.Header().Get("Cache-Control"))
+}
+
+func TestAssetRouteServesSchemas(t *testing.T) {
+	router := chi.NewMux()
+	srv := &Server{}
+	srv.setupAssetRoutesWithFS(router, "", fstest.MapFS{})
+
+	for path, schema := range map[string][]byte{
+		"/assets/workflow-test.schema.json": cmnschema.WorkflowTestSchemaJSON,
+		"/assets/inventory.schema.json":     cmnschema.InventorySchemaJSON,
+	} {
+		recorder := httptest.NewRecorder()
+		router.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, path, nil))
+
+		assert.Equal(t, http.StatusOK, recorder.Code, path)
+		assert.Equal(t, "application/json", recorder.Header().Get("Content-Type"), path)
+		assert.Equal(t, schema, recorder.Body.Bytes(), path)
+	}
 }
 
 func TestCacheControlForAssetCachesContentHashedJavaScriptChunks(t *testing.T) {
@@ -545,6 +650,7 @@ func TestServerAuthRoutesUseEvaluatedBasePathAndKeepProxyHeadersScoped(t *testin
 			GroupsHeader:  "X-Proxy-Groups",
 			Provision:     proxyProvision,
 			AuthService:   proxyTokenStub{},
+			TrustedSource: func(*http.Request) bool { return true },
 			LoginBasePath: "/dagu",
 			InitialSetupComplete: func(context.Context) (bool, error) {
 				return true, nil
@@ -770,7 +876,11 @@ func newNotificationStores(t *testing.T, newLease func() chatbridge.Lease) Store
 	encryptor, err := crypto.NewEncryptor(key)
 	require.NoError(t, err)
 	backend := persisfile.NewBackend(config.PathsConfig{DataDir: dataDir})
-	notifications, err := persisfile.NewNotificationStore(backend.Collection(persis.CollectionNotifications), encryptor)
+	notifications, err := persisfile.NewNotificationStore(
+		backend.Collection(persis.CollectionNotifications),
+		backend.Collection(persis.CollectionNotificationChannels),
+		encryptor,
+	)
 	require.NoError(t, err)
 	return Stores{
 		Event:                eventstore.New(events),
@@ -877,20 +987,33 @@ func TestUpdateCheckerStatus(t *testing.T) {
 			LastCheck:       time.Now(),
 			LatestVersion:   "v9.9.9",
 			UpdateAvailable: true,
-		}})
+		}}, false)
 
 		status := checker.UpdateStatus()
 		assert.True(t, status.UpdateAvailable)
 		assert.Equal(t, "v9.9.9", status.LatestVersion)
 		assert.Equal(t, wantCommand, status.UpgradeCommand)
 		assert.False(t, status.RestartRequired)
+		assert.False(t, status.WebUpgradeAvailable)
+	})
+
+	// The web UI offers the upgrade only while there is one to install.
+	t.Run("web upgrade", func(t *testing.T) {
+		t.Parallel()
+
+		cache := &upgrade.UpgradeCheckCache{LastCheck: time.Now(), LatestVersion: "v9.9.9", UpdateAvailable: true}
+		assert.True(t, newUpdateChecker(context.Background(), staticUpgradeCacheStore{cache: cache}, true).UpdateStatus().WebUpgradeAvailable)
+
+		upToDate := &upgrade.UpgradeCheckCache{LastCheck: time.Now(), LatestVersion: "v1.0.0"}
+		assert.False(t, newUpdateChecker(context.Background(), staticUpgradeCacheStore{cache: upToDate}, true).UpdateStatus().WebUpgradeAvailable)
+		assert.False(t, newUpdateChecker(context.Background(), nil, true).UpdateStatus().WebUpgradeAvailable)
 	})
 
 	// Restart detection is local, so it stays on when update checks are disabled.
 	t.Run("update checks disabled", func(t *testing.T) {
 		t.Parallel()
 
-		status := newUpdateChecker(context.Background(), nil).UpdateStatus()
+		status := newUpdateChecker(context.Background(), nil, false).UpdateStatus()
 		assert.False(t, status.UpdateAvailable)
 		assert.Empty(t, status.LatestVersion)
 		assert.Equal(t, wantCommand, status.UpgradeCommand)
@@ -921,6 +1044,23 @@ func TestEvaluateConfiguredBasePathRejectsURLSyntax(t *testing.T) {
 			_, err := evaluateConfiguredBasePath(testContext(t), basePath)
 			require.ErrorContains(t, err, "local URL path")
 		})
+	}
+}
+
+func TestHealthPath(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		basePath, apiBasePath, want string
+	}{
+		{want: "/api/v1/health"},
+		{basePath: "/dagu/", want: "/dagu/api/v1/health"},
+		{basePath: "/dagu", apiBasePath: "/rest", want: "/dagu/rest/health"},
+	} {
+		cfg := &config.Config{Server: config.Server{BasePath: tc.basePath, APIBasePath: tc.apiBasePath}}
+		got, err := HealthPath(testContext(t), cfg)
+		require.NoError(t, err)
+		assert.Equal(t, tc.want, got)
 	}
 }
 
@@ -1095,4 +1235,51 @@ func TestRunShutdownSequence_WithoutHTTPStillShutsDownTerminalAndAudit(t *testin
 
 	require.ErrorIs(t, err, terminalErr)
 	assert.Equal(t, []string{"terminal", "audit"}, calls)
+}
+
+// The run events alone feed the change feed, so a server without them leaves
+// the topic out, and a list polls the activity instead.
+func TestRunChangesTopicNeedsTheEventService(t *testing.T) {
+	t.Parallel()
+	stream := func(srv *Server) string {
+		mux := sse.NewMultiplexer(sse.StreamConfig{HeartbeatInterval: time.Hour}, nil)
+		t.Cleanup(mux.Shutdown)
+		srv.registerDedicatedSSEFetchers(mux)
+		ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+		defer cancel()
+		req := httptest.NewRequest(
+			http.MethodGet,
+			"/api/v1/events/stream?topic="+url.QueryEscape("dagrunchanges:all"),
+			nil,
+		).WithContext(ctx)
+		recorder := httptest.NewRecorder()
+		sse.NewMultiplexHandler(mux, nil).HandleStream(recorder, req)
+		return recorder.Body.String()
+	}
+
+	assert.Contains(t, stream(&Server{apiV1: &apiv1.API{}}), `"code":"unsupported_topic"`)
+	body := stream(&Server{apiV1: &apiv1.API{}, eventService: eventstore.New(nil)})
+	assert.NotContains(t, body, "unsupported_topic")
+	assert.Contains(t, body, `"topic":"dagrunchanges:all"`)
+}
+
+// A reset of the stream of app events tells of files, not of runs: the change
+// feed keeps its changes, so the lists do not read all their activity again.
+func TestAppStreamResetKeepsRunChanges(t *testing.T) {
+	t.Parallel()
+	mux := sse.NewMultiplexer(sse.StreamConfig{HeartbeatInterval: time.Hour}, nil)
+	t.Cleanup(mux.Shutdown)
+	srv := &Server{apiV1: &apiv1.API{}, sseMultiplexer: mux}
+	changes := func() int {
+		data, err := srv.apiV1.GetDAGRunChangesData(context.Background(), "all")
+		require.NoError(t, err)
+		return len(data.(openapiv1.DAGRunChanges).Changes)
+	}
+	srv.apiV1.DAGRunsChanged(nil)
+	testutil.WaitForClockTick(t)
+	srv.apiV1.DAGRunsChanged([]*eventstore.DAGRunStatusSnapshot{{Name: "d", DAGFile: "d"}})
+	require.Equal(t, 1, changes())
+
+	srv.wakeMultiplexedTopicsForAppEvent(sse.AppEvent{Type: sse.AppEventTypeReset})
+	assert.Equal(t, 1, changes())
 }

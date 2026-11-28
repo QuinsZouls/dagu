@@ -14,6 +14,7 @@ import (
 
 	"github.com/dagucloud/dagu/v2/internal/llm"
 	"github.com/dagucloud/dagu/v2/internal/llm/providers/chatcontent"
+	"github.com/dagucloud/dagu/v2/internal/llm/providers/chatusage"
 )
 
 const (
@@ -86,11 +87,7 @@ func (p *Provider) Chat(ctx context.Context, req *llm.ChatRequest) (*llm.ChatRes
 		Content:          choice.Message.Content,
 		ReasoningContent: reasoningContent,
 		FinishReason:     choice.FinishReason,
-		Usage: llm.Usage{
-			PromptTokens:     resp.Usage.PromptTokens,
-			CompletionTokens: resp.Usage.CompletionTokens,
-			TotalTokens:      resp.Usage.TotalTokens,
-		},
+		Usage:            resp.Usage.LLM(),
 	}
 
 	// Extract tool calls if present
@@ -281,13 +278,17 @@ func (p *Provider) streamResponse(ctx context.Context, body io.ReadCloser, event
 			continue
 		}
 
+		// A failure after the status was sent arrives as an error chunk
+		// that ends the stream.
+		if err := llm.StreamError(providerName, chunk.Error); err != nil {
+			events <- llm.StreamEvent{Error: err, Done: true}
+			return
+		}
+
 		// Capture usage if present
 		if chunk.Usage != nil {
-			usage = &llm.Usage{
-				PromptTokens:     chunk.Usage.PromptTokens,
-				CompletionTokens: chunk.Usage.CompletionTokens,
-				TotalTokens:      chunk.Usage.TotalTokens,
-			}
+			chunkUsage := chunk.Usage.LLM()
+			usage = &chunkUsage
 		}
 
 		if len(chunk.Choices) > 0 && chunk.Choices[0].Delta.Content != "" {
@@ -372,11 +373,7 @@ type chatCompletionResponse struct {
 		Message      responseMessage `json:"message"`
 		FinishReason string          `json:"finish_reason"`
 	} `json:"choices"`
-	Usage struct {
-		PromptTokens     int `json:"prompt_tokens"`
-		CompletionTokens int `json:"completion_tokens"`
-		TotalTokens      int `json:"total_tokens"`
-	} `json:"usage"`
+	Usage chatusage.Usage `json:"usage"`
 }
 
 type responseMessage struct {
@@ -391,10 +388,11 @@ type responseMessage struct {
 }
 
 type streamChunk struct {
-	ID      string `json:"id"`
-	Object  string `json:"object"`
-	Created int64  `json:"created"`
-	Model   string `json:"model"`
+	Error   json.RawMessage `json:"error,omitempty"`
+	ID      string          `json:"id"`
+	Object  string          `json:"object"`
+	Created int64           `json:"created"`
+	Model   string          `json:"model"`
 	Choices []struct {
 		Index int `json:"index"`
 		Delta struct {
@@ -403,9 +401,5 @@ type streamChunk struct {
 		} `json:"delta"`
 		FinishReason string `json:"finish_reason,omitempty"`
 	} `json:"choices"`
-	Usage *struct {
-		PromptTokens     int `json:"prompt_tokens"`
-		CompletionTokens int `json:"completion_tokens"`
-		TotalTokens      int `json:"total_tokens"`
-	} `json:"usage,omitempty"`
+	Usage *chatusage.Usage `json:"usage,omitempty"`
 }

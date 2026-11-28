@@ -1,6 +1,7 @@
 // Copyright (C) 2026 Yota Hamada
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+import { ServiceDAGState } from '@/api/v1/schema';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { RefreshButton } from '@/components/ui/refresh-button';
@@ -24,6 +25,9 @@ import {
   useDAGRunActivity,
 } from '../features/activity/hooks/useDAGRunActivity';
 import { useGettingStarted } from '../features/activity/hooks/useGettingStarted';
+import { ServiceDAGStrip } from '../features/service-dags/components/ServiceDAGStrip';
+import { useServiceDAGs } from '../features/service-dags/hooks/useServiceDAGs';
+import { filterServiceDAGsByName } from '../features/service-dags/lib/filterServiceDAGs';
 import {
   attentionItems,
   fitRange,
@@ -39,6 +43,7 @@ import {
 import { CreateDAGButton } from '../features/dags/components/common';
 import PathsCard from '../features/system-status/components/PathsCard';
 import { useQuery } from '../hooks/api';
+import { useClock } from '../hooks/useClock';
 import { useSchedulerPause } from '../hooks/useSchedulerPause';
 import dayjs from '../lib/dayjs';
 import { workspaceSelectionQuery } from '../lib/workspace';
@@ -67,15 +72,7 @@ function getDayBounds(
 }
 
 function useNowSeconds(): number {
-  const [now, setNow] = React.useState(() => Math.floor(Date.now() / 1000));
-  React.useEffect(() => {
-    const timer = setInterval(
-      () => setNow(Math.floor(Date.now() / 1000)),
-      NOW_TICK_MS
-    );
-    return () => clearInterval(timer);
-  }, []);
-  return now;
+  return useClock(NOW_TICK_MS, (now) => Math.floor(now / 1000));
 }
 
 function GettingStartedPanel(): React.ReactElement {
@@ -221,6 +218,9 @@ function Dashboard(): React.ReactElement {
     paused,
     resume,
   } = useDAGRunActivity(activityWindow, workspaceQuery, remoteNode);
+  // A service DAG restarts all the time, so the lists leave its runs out
+  // and a strip of cards shows it instead.
+  const { serviceDAGs, error: serviceDAGsError } = useServiceDAGs();
   // Shares the pause banner's request, so it costs nothing extra.
   const { schedulerRunning } = useSchedulerPause();
   const gettingStarted = useGettingStarted();
@@ -250,6 +250,10 @@ function Dashboard(): React.ReactElement {
       filteredRuns: runs.filter((run) => matches(run.name)),
     };
   }, [activity, runs, filter]);
+  const filteredServiceDAGs = React.useMemo(
+    () => filterServiceDAGsByName(serviceDAGs, filter),
+    [serviceDAGs, filter]
+  );
 
   // The lanes also draw runs still going from before the window, which the
   // window's run list leaves out, so the empty states count them too.
@@ -280,6 +284,8 @@ function Dashboard(): React.ReactElement {
   const isEmpty =
     !!activity &&
     laneRuns.length === 0 &&
+    serviceDAGs.length === 0 &&
+    !serviceDAGsError &&
     (!live ||
       (activity.active.length === 0 &&
         activity.attention.length === 0 &&
@@ -386,12 +392,14 @@ function Dashboard(): React.ReactElement {
                 items={attentionItems(
                   filteredActivity,
                   filteredRuns,
-                  nowSeconds
+                  nowSeconds,
+                  filteredServiceDAGs
                 )}
                 remoteNode={remoteNode}
                 onChanged={() => void refresh()}
               />
             )}
+            <ServiceDAGStrip nameFilter={filter} className="px-0" />
             <section className="flex min-w-0 flex-col gap-2">
               <div className="flex items-center justify-between gap-2">
                 <h2 className="text-sm font-medium text-foreground">
@@ -495,6 +503,11 @@ function Dashboard(): React.ReactElement {
                 queues={filteredActivity.queues}
                 remoteNode={remoteNode}
                 nowSeconds={nowSeconds}
+                serviceDAGsRunning={
+                  filteredServiceDAGs.filter(
+                    (dag) => dag.state === ServiceDAGState.running
+                  ).length
+                }
               />
               <UpNext
                 upcoming={filteredActivity.upcoming}

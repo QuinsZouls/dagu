@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"maps"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -24,8 +25,11 @@ import (
 var (
 	// IdentifierPattern matches variable and ask.as names.
 	IdentifierPattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
-	// FileNamePattern matches screenshot and profile names.
+	// FileNamePattern matches profile names.
 	FileNamePattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
+	// ScreenshotNamePattern matches screenshot names: a letter or digit of any
+	// script, then letters, marks, digits, '.', '_', or '-'.
+	ScreenshotNamePattern = regexp.MustCompile(`^[\p{L}\p{N}][\p{L}\p{M}\p{N}._-]*$`)
 	// variableReferencePattern finds %name% references.
 	variableReferencePattern = regexp.MustCompile(`%([A-Za-z_][A-Za-z0-9_]*)%`)
 )
@@ -132,15 +136,27 @@ func Correction(reason error) string {
 	return fmt.Sprintf(correctionFormat, reason)
 }
 
+// AppendCorrection adds the rejected answer and a correction for reason to
+// req, as plain messages. The messages go on req's own copy, so a slice
+// that other requests share is never written.
+func AppendCorrection(req *llmpkg.ChatRequest, rejected string, reason error) {
+	req.Messages = append(slices.Clip(req.Messages),
+		llmpkg.Message{Role: llmpkg.RoleAssistant, Content: rejected},
+		llmpkg.Message{Role: llmpkg.RoleUser, Content: Correction(reason)},
+	)
+}
+
 // RejectedAnswer returns what the model answered: the respond call's
-// arguments, otherwise its text.
+// arguments, otherwise its text, whichever is first not blank. A blank
+// answer becomes a placeholder, since providers reject an empty assistant
+// message.
 func RejectedAnswer(resp *llmpkg.ChatResponse) string {
 	for _, call := range resp.ToolCalls {
-		if call.Function.Name == RespondToolName {
+		if call.Function.Name == RespondToolName && strings.TrimSpace(call.Function.Arguments) != "" {
 			return call.Function.Arguments
 		}
 	}
-	if resp.Content != "" {
+	if strings.TrimSpace(resp.Content) != "" {
 		return resp.Content
 	}
 	return emptyAnswer

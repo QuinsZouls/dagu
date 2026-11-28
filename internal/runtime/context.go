@@ -18,6 +18,14 @@ type (
 	Context = runctx.Context
 	// DAGLoader is an alias for runctx.DAGLoader.
 	DAGLoader = runctx.DAGLoader
+	// NodeSelector finds the inventory nodes of steps with nodes.
+	NodeSelector = runctx.NodeSelector
+	// TrustedHostKeys finds the host keys trusted for nodes.
+	TrustedHostKeys = runctx.TrustedHostKeys
+	// Connections hands out the connections that a run's DAG declares.
+	Connections = runctx.Connections
+	// RedirectRoot is an alias for runctx.RedirectRoot.
+	RedirectRoot = runctx.RedirectRoot
 	// Dispatcher is an alias for execution.Dispatcher
 	Dispatcher = dispatch.Dispatcher
 	// RunStatus is an alias for execution.RunStatus
@@ -48,6 +56,8 @@ var (
 	WithAttemptID = runctx.WithAttemptID
 	// WithWorkerID sets the execution host identifier.
 	WithWorkerID = runctx.WithWorkerID
+	// WithProject sets the name of the run's project.
+	WithProject = runctx.WithProject
 	// WithTriggerType sets the DAG-run trigger type.
 	WithTriggerType = runctx.WithTriggerType
 	// WithTriggerActor sets the attributable trigger actor.
@@ -56,6 +66,12 @@ var (
 	WithRunStartedAt = runctx.WithRunStartedAt
 	// WithScheduleTime sets the logical schedule time.
 	WithScheduleTime = runctx.WithScheduleTime
+	// WithScheduleWindow sets the window the schedule slot owns.
+	WithScheduleWindow = runctx.WithScheduleWindow
+	// WithDates sets the run's dates.
+	WithDates = runctx.WithDates
+	// WithBoundNode sets the node a bound run reads as ${node.*}.
+	WithBoundNode = runctx.WithBoundNode
 	// WithParams sets runtime parameters.
 	WithParams = runctx.WithParams
 	// WithParamsJSON replaces the DAG's params JSON in the environment steps
@@ -74,6 +90,8 @@ var (
 	WithDefaultSecrets = runctx.WithDefaultSecrets
 	// WithSecrets sets secret environment variables.
 	WithSecrets = runctx.WithSecrets
+	// WithMaskedSecrets sets secret values that are masked but not exported.
+	WithMaskedSecrets = runctx.WithMaskedSecrets
 	// WithLogEncoding sets the log file character encoding.
 	WithLogEncoding = runctx.WithLogEncoding
 	// WithLogWriterFactory sets the log writer factory for remote log streaming.
@@ -86,8 +104,21 @@ var (
 	WithStateStore = runctx.WithStateStore
 	// WithMaterializationStore sets the build materialization store.
 	WithMaterializationStore = runctx.WithMaterializationStore
+	// WithNodeSelector sets where steps with nodes find their nodes.
+	WithNodeSelector = runctx.WithNodeSelector
+	// WithTargetNodes sets the nodes the run is narrowed to.
+	WithTargetNodes = runctx.WithTargetNodes
+	// WithHostKeys sets where connections to nodes find trusted host keys.
+	WithHostKeys = runctx.WithHostKeys
+	// WithConnections sets where the run's steps get their connections.
+	WithConnections = runctx.WithConnections
 	// WithNoReuse records that manifest hits are disabled for the run.
 	WithNoReuse = runctx.WithNoReuse
+	// WithRedirectRoot sets where the run writes step redirect files.
+	WithRedirectRoot = runctx.WithRedirectRoot
+	// WithSecretValues records the secret values that replace the run's
+	// secret providers.
+	WithSecretValues = runctx.WithSecretValues
 	// WithDAGRunLogDir sets the base log directory for newly persisted DAG runs.
 	WithDAGRunLogDir = runctx.WithDAGRunLogDir
 	// WithDAGRunArtifactDir sets the base artifact directory for newly persisted DAG runs.

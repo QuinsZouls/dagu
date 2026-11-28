@@ -30,7 +30,9 @@ import (
 	"github.com/dagucloud/dagu/v2/internal/runtime"
 	dockerexec "github.com/dagucloud/dagu/v2/internal/runtime/builtin/docker"
 	"github.com/dagucloud/dagu/v2/internal/runtime/executor"
+	"github.com/dagucloud/dagu/v2/internal/runtime/modelusage"
 	"github.com/dagucloud/dagu/v2/internal/runtime/resourcelimit"
+	"github.com/dagucloud/dagu/v2/internal/runtime/untrusted"
 	"github.com/goccy/go-yaml"
 	dockerclient "github.com/moby/moby/client"
 )
@@ -68,6 +70,7 @@ type harnessExecutor struct {
 	acpCancel              context.CancelFunc
 	acpClient              *acpHarnessClient
 	acpStopCode            int
+	managedCancel          context.CancelFunc
 	stopRequested          bool
 	stdout                 io.Writer
 	stderr                 io.Writer
@@ -86,6 +89,7 @@ type harnessExecutor struct {
 	agentSession           *ir.AgentSession
 	progressCallback       func()
 	managedHost            opencodehost.Config
+	promptSubmitted        bool
 	determinedStatus       ir.NodeStatus
 	hasDeterminedStatus    bool
 
@@ -179,6 +183,7 @@ func (e *harnessExecutor) stop(req cmdutil.StopRequest) error {
 		}
 	}
 	acpCancel, acpClient := e.acpCancel, e.acpClient
+	managedCancel := e.managedCancel
 	process := e.process
 	cli := e.containerClient
 	containerCancel := e.containerCancel
@@ -193,6 +198,11 @@ func (e *harnessExecutor) stop(req cmdutil.StopRequest) error {
 		if req.Intent.IsForce() || !acpClient.cancelTurn() {
 			acpCancel()
 		}
+		return nil
+	}
+	if managedCancel != nil && req.Intent.IsTermination() {
+		// The managed run interrupts its session and confirms that it stopped.
+		managedCancel()
 		return nil
 	}
 	var stopErr error
@@ -291,6 +301,10 @@ func (e *harnessExecutor) Run(ctx context.Context) error {
 			// Cancellation can race a real failure, such as a missing binary.
 			return errors.Join(ctx.Err(), err)
 		}
+		if e.isStopRequested() {
+			// A graceful stop leaves ctx intact; a stopped step starts no fallback.
+			return err
+		}
 		if i+1 < len(e.configs) {
 			next := e.configs[i+1]
 			_, _ = fmt.Fprintf(
@@ -312,12 +326,38 @@ func (e *harnessExecutor) Run(ctx context.Context) error {
 	return nil
 }
 
+// RunsUntrusted implements executor.UntrustedRunner: each process of the
+// harness starts through untrusted.StartManagedProcess.
+func (*harnessExecutor) RunsUntrusted() {}
+
+func (e *harnessExecutor) isStopRequested() bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.stopRequested
+}
+
 // runOnce dispatches one provider attempt to its protocol and execution backend.
 func (e *harnessExecutor) runOnce(ctx context.Context, cfg providerConfig) (*os.File, error) {
+	hasRootContainer := rootContainerConfigured(ctx)
+	if untrusted.FromContext(ctx) != nil {
+		// An untrusted step runs its agent as a process of the host, never in a
+		// container or in the managed OpenCode service of the server (Spec 103).
+		if e.step.Container != nil || hasRootContainer {
+			return nil, fmt.Errorf("harness: untrusted step %q cannot run in a container", e.step.Name)
+		}
+		if cfg.managed {
+			if cfg.required {
+				return nil, fmt.Errorf("harness: untrusted step %q cannot use the managed OpenCode service", e.step.Name)
+			}
+			_, _ = fmt.Fprintln(e.stderrWriter(), "harness: using legacy OpenCode CLI because the step is untrusted")
+			cfg.managed = false
+		}
+	}
 	if cfg.definition != nil && cfg.definition.Protocol == ir.HarnessProtocolACP {
+		// An ACP agent does not report what its models used.
+		modelusage.FromContext(ctx).MarkNotReported(cfg.name)
 		return e.runACP(ctx, cfg)
 	}
-	hasRootContainer := rootContainerConfigured(ctx)
 	if cfg.managed && e.step.Container == nil && !hasRootContainer {
 		host, available, err := opencodehost.ConfigFromContext(ctx)
 		if err != nil && cfg.required {
@@ -326,7 +366,7 @@ func (e *harnessExecutor) runOnce(ctx context.Context, cfg providerConfig) (*os.
 		fallbackReported := false
 		if err == nil && available {
 			stdout, managedErr := e.runManagedOpenCode(ctx, cfg, host)
-			if managedErr == nil || cfg.required {
+			if managedErr == nil || cfg.required || ctx.Err() != nil || e.isStopRequested() {
 				return stdout, managedErr
 			}
 			e.mu.Lock()
@@ -360,6 +400,9 @@ func (e *harnessExecutor) runOnce(ctx context.Context, cfg providerConfig) (*os.
 		_, _ = fmt.Fprintln(e.stderrWriter(), "harness: using legacy OpenCode CLI: "+cfg.modeReason)
 	}
 
+	// A coding agent's command line does not report what its models used.
+	modelusage.FromContext(ctx).MarkNotReported(cfg.name)
+
 	if e.step.Container != nil {
 		return e.runContainerOnce(ctx, cfg)
 	}
@@ -380,6 +423,12 @@ func rootContainerConfigured(ctx context.Context) bool {
 // non-container path). Unchanged from the original runOnce behavior.
 func (e *harnessExecutor) runHostSubprocessOnce(ctx context.Context, cfg providerConfig) (*os.File, error) {
 	e.mu.Lock()
+	// Checked under the lock that registers the backend, so a stop either
+	// keeps it from starting or finds it to stop.
+	if e.stopRequested {
+		e.mu.Unlock()
+		return nil, context.Canceled
+	}
 
 	env := runtime.GetEnv(ctx)
 	tw := executor.NewTailWriterWithEncoding(e.stderrWriter(), 0, env.LogEncodingCharset)
@@ -549,6 +598,12 @@ func buildHarnessContainerRunConfig(
 // chosen by the DAGU_CONTAINER_RUNTIME service setting. No docker/podman CLI subprocess is used.
 func (e *harnessExecutor) runContainerOnce(ctx context.Context, cfg providerConfig) (*os.File, error) {
 	e.mu.Lock()
+	// Checked under the lock that registers the backend, so a stop either
+	// keeps it from starting or finds it to stop.
+	if e.stopRequested {
+		e.mu.Unlock()
+		return nil, context.Canceled
+	}
 
 	env := runtime.GetEnv(ctx)
 	tw := executor.NewTailWriterWithEncoding(e.stderrWriter(), 0, env.LogEncodingCharset)
@@ -723,6 +778,12 @@ func waitForCanceledContainerRun(ctx context.Context, runDone <-chan containerRu
 
 func (e *harnessExecutor) runSharedContainerOnce(ctx context.Context, cfg providerConfig) (*os.File, error) {
 	e.mu.Lock()
+	// Checked under the lock that registers the backend, so a stop either
+	// keeps it from starting or finds it to stop.
+	if e.stopRequested {
+		e.mu.Unlock()
+		return nil, context.Canceled
+	}
 
 	env := runtime.GetEnv(ctx)
 	tw := executor.NewTailWriterWithEncoding(e.stderrWriter(), 0, env.LogEncodingCharset)
@@ -827,7 +888,7 @@ func sharedContainerHarnessEnv(userEnv map[string]string) []string {
 }
 
 func (e *harnessExecutor) startAndWaitLocked(ctx context.Context, cmd *exec.Cmd, stdout *os.File, tw *executor.TailWriter, logEncoding string) (*os.File, error) {
-	process, err := cmdutil.StartManagedProcess(cmd)
+	process, err := untrusted.StartManagedProcess(ctx, cmd)
 	if err != nil {
 		e.exitCode = exitCodeFromError(err)
 		_ = cleanupStdoutSpool(stdout)

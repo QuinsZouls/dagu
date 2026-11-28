@@ -18,9 +18,9 @@ import (
 func ExpandEnvContext(ctx context.Context, s string) string {
 	scope := GetEnvScope(ctx)
 	if scope == nil {
-		return expandWithLookup(s, lookupProcessEnv, true)
+		return expandWithLookup(s, hostReadsFrom(ctx).lookup, true)
 	}
-	return scope.Expand(s)
+	return expandWithLookup(s, scopeLookup(ctx, scope), true)
 }
 
 // expandEnvScopeOnly expands $VAR and ${VAR} using only non-OS-sourced
@@ -30,12 +30,34 @@ func expandEnvScopeOnly(ctx context.Context, s string) string {
 	if scope == nil {
 		return s
 	}
-	return expandWithLookup(s, func(key string) (string, bool) {
+	return expandWithLookup(s, scopeNonOSLookup(ctx, scope), true)
+}
+
+// scopeLookup returns a lookup of the entries in scope that records the
+// masked reads and the host reads through ctx.
+func scopeLookup(ctx context.Context, scope *EnvScope) func(string) (string, bool) {
+	reads := maskedReadsFrom(ctx)
+	hosts := hostReadsFrom(ctx)
+	return func(key string) (string, bool) {
+		entry, ok := scope.GetEntry(key)
+		if ok {
+			reads.noteEntry(entry)
+			hosts.noteEntry(entry)
+		}
+		return entry.Value, ok
+	}
+}
+
+// scopeNonOSLookup is scopeLookup without the entries from the OS environment.
+func scopeNonOSLookup(ctx context.Context, scope *EnvScope) func(string) (string, bool) {
+	reads := maskedReadsFrom(ctx)
+	return func(key string) (string, bool) {
 		if entry, ok := scope.GetEntry(key); ok && entry.Source != EnvSourceOS {
+			reads.noteEntry(entry)
 			return entry.Value, true
 		}
 		return "", false
-	}, true)
+	}
 }
 
 // shellEnviron implements expand.Environ for POSIX shell expansion.

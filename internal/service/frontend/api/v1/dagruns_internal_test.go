@@ -144,12 +144,12 @@ func (stopDAGRunProcRepository) IsAttemptAlive(context.Context, string, ir.DAGRu
 	return false, nil
 }
 
-func (stopDAGRunProcRepository) LatestFreshEntryByDAGName(context.Context, string, string) (*proc.ProcEntry, error) {
+func (stopDAGRunProcRepository) FreshEntriesByDAGName(context.Context, string, string) ([]proc.ProcEntry, error) {
 	return nil, nil
 }
 
-func (s failingHistoryDAGRunStore) RecentStatuses(context.Context, string, int) ([]ir.DAGRunStatus, error) {
-	return nil, s.err
+func (s failingHistoryDAGRunStore) QueryStatuses(context.Context, persis.DAGRunStatusQuery) (persis.DAGRunStatusPage, error) {
+	return persis.DAGRunStatusPage{}, s.err
 }
 
 func (s failingHistoryDAGRunStore) FindAttempt(context.Context, ir.DAGRunRef) (dagrun.Attempt, error) {
@@ -198,6 +198,36 @@ func TestDAGHistoryReturnsRecentStatusStoreErrors(t *testing.T) {
 	_, err = a.GetDAGHistoryData(context.Background(), "daily.yaml")
 	require.ErrorIs(t, err, storeErr)
 	require.ErrorContains(t, err, "list recent DAG runs for daily")
+}
+
+// The DAG history feed lists the backfill runs only when its topic asks.
+func TestDAGHistoryDataIncludesBackfillOnRequest(t *testing.T) {
+	t.Parallel()
+
+	for identifier, exclude := range map[string]bool{
+		"daily.yaml":                      true,
+		"daily.yaml?includeBackfill=true": false,
+	} {
+		store := &recordingHistoryDAGRunStore{}
+		a := &API{
+			dagRepository:    persis.NewDAGRepository(historyDAGDefinitionStore{}, persis.DAGRepositoryOptions{}),
+			dagRunRepository: persis.NewDAGRunRepository(store, nil, persis.DAGRunRepositoryOptions{}),
+		}
+		_, err := a.GetDAGHistoryData(context.Background(), identifier)
+		require.NoError(t, err)
+		require.NotEmpty(t, store.queries, identifier)
+		assert.Equal(t, exclude, store.queries[0].ExcludeBackfill, identifier)
+	}
+}
+
+type recordingHistoryDAGRunStore struct {
+	testutil.DAGRunStoreStub
+	queries []persis.DAGRunStatusQuery
+}
+
+func (s *recordingHistoryDAGRunStore) QueryStatuses(_ context.Context, query persis.DAGRunStatusQuery) (persis.DAGRunStatusPage, error) {
+	s.queries = append(s.queries, query)
+	return persis.DAGRunStatusPage{}, nil
 }
 
 func TestStopAllDAGRunsProcessesBoundedPages(t *testing.T) {
@@ -560,7 +590,7 @@ func TestApprovalResumeFailure(t *testing.T) {
 			cfg := &config.Config{Queues: config.Queues{Enabled: true, Config: []config.QueueConfig{{Name: status.Name, MaxActiveRuns: 1}}}}
 			cfg.Server.Permissions = map[config.Permission]bool{config.PermissionRunDAGs: true}
 			queueStore := &testutil.MockQueueStore{}
-			queueStore.On("Enqueue", mock.Anything, status.Name, queue.QueuePriorityLow, status.DAGRun()).Return(errors.New("temporary queue failure")).Twice()
+			queueStore.On("Enqueue", mock.Anything, status.Name, queue.QueuePriorityHigh, status.DAGRun()).Return(errors.New("temporary queue failure")).Twice()
 			a := &API{config: cfg, dagRunRepository: repository, procRepository: &manualStepProcRepository{},
 				dagRunMgr: runtimepkg.NewManager(repository, nil, cfg), queueStore: queueStore}
 			ctx := auth.WithUser(t.Context(), &auth.User{ID: "reviewer-id", Username: "reviewer"})
@@ -774,7 +804,7 @@ func TestResumeQueueFailure(t *testing.T) {
 			}
 			if !missing {
 				queueStore := &testutil.MockQueueStore{}
-				queueStore.On("Enqueue", mock.Anything, approved.Name, queue.QueuePriorityLow, approved.DAGRun()).Return(queueErr).Once()
+				queueStore.On("Enqueue", mock.Anything, approved.Name, queue.QueuePriorityHigh, approved.DAGRun()).Return(queueErr).Once()
 				t.Cleanup(func() { queueStore.AssertExpectations(t) })
 				a.queueStore = queueStore
 			}
@@ -1145,6 +1175,16 @@ func TestApprovalMutationsRecordAuthenticatedSubjectID(t *testing.T) {
 	applyRejection(ctx, rejected, status, nil)
 	assert.Equal(t, "reviewer", rejected.RejectedBy)
 	assert.Equal(t, "user-1", rejected.RejectedByID)
+}
+
+// An approval input replaces the output variable of the same name, so a
+// resumed step reads the input instead of failing on the masked value.
+func TestApprovalInputReplacesMaskedOutput(t *testing.T) {
+	t.Parallel()
+
+	node := &ir.Node{MaskedOutputs: &ir.MaskedOutputs{Variables: []string{"TOKEN", "REGION"}, Captured: true}}
+	applyApproval(context.Background(), node, &openapiv1.ApproveStepRequest{Inputs: ptrOf(map[string]string{"TOKEN": "real"})})
+	assert.Equal(t, &ir.MaskedOutputs{Variables: []string{"REGION"}, Captured: true}, node.MaskedOutputs)
 }
 
 func TestApplyInlineEnqueueLabels_ArrayLabels(t *testing.T) {
@@ -1876,6 +1916,64 @@ func TestAgentActionWhileRunning(t *testing.T) {
 	}
 }
 
+// Answering an agent interaction or restarting an agent session changes run
+// state and can queue execution, so a viewer who can read the run is refused
+// while an operator succeeds.
+func TestAgentActionRequiresExecute(t *testing.T) {
+	answers := [][]string{{"yes"}}
+	body := &openapiv1.AgentInteractionResponseRequest{Answers: &answers}
+	actions := []struct {
+		name  string
+		child bool
+		ok    any
+		call  func(context.Context, *agentResumeFixture) (any, error)
+	}{
+		{name: "Respond", ok: &openapiv1.RespondDAGRunStepAgentInteraction200JSONResponse{}, call: func(ctx context.Context, f *agentResumeFixture) (any, error) {
+			return f.api.RespondDAGRunStepAgentInteraction(ctx, openapiv1.RespondDAGRunStepAgentInteractionRequestObject{
+				Name: f.root.Name, DagRunId: f.root.ID, StepName: "agent", InteractionId: "ask-1", Body: body,
+			})
+		}},
+		{name: "RespondSub", child: true, ok: &openapiv1.RespondSubDAGRunStepAgentInteraction200JSONResponse{}, call: func(ctx context.Context, f *agentResumeFixture) (any, error) {
+			return f.api.RespondSubDAGRunStepAgentInteraction(ctx, openapiv1.RespondSubDAGRunStepAgentInteractionRequestObject{
+				Name: f.root.Name, DagRunId: f.root.ID, SubDAGRunId: f.subRunID, StepName: "agent", InteractionId: "ask-1", Body: body,
+			})
+		}},
+		{name: "Restart", ok: &openapiv1.RestartDAGRunStepAgentSession200JSONResponse{}, call: func(ctx context.Context, f *agentResumeFixture) (any, error) {
+			return f.api.RestartDAGRunStepAgentSession(ctx, openapiv1.RestartDAGRunStepAgentSessionRequestObject{
+				Name: f.root.Name, DagRunId: f.root.ID, StepName: "agent",
+			})
+		}},
+		{name: "RestartSub", child: true, ok: &openapiv1.RestartSubDAGRunStepAgentSession200JSONResponse{}, call: func(ctx context.Context, f *agentResumeFixture) (any, error) {
+			return f.api.RestartSubDAGRunStepAgentSession(ctx, openapiv1.RestartSubDAGRunStepAgentSessionRequestObject{
+				Name: f.root.Name, DagRunId: f.root.ID, SubDAGRunId: f.subRunID, StepName: "agent",
+			})
+		}},
+	}
+	for _, action := range actions {
+		for _, role := range []auth.Role{auth.RoleViewer, auth.RoleOperator} {
+			t.Run(action.name+"/"+role.String(), func(t *testing.T) {
+				f := newAgentResumeFixture(t, action.child, false)
+				f.api.config.Server.Permissions = map[config.Permission]bool{config.PermissionRunDAGs: true}
+				f.api.authService = struct{ AuthService }{}
+				ctx := auth.WithUser(t.Context(), &auth.User{Role: role})
+				before, err := cloneManualStatus(f.status)
+				require.NoError(t, err)
+
+				response, err := action.call(ctx, f)
+
+				if role == auth.RoleViewer {
+					require.ErrorIs(t, err, errInsufficientPermissions)
+					assert.Equal(t, before, f.status)
+					assert.Empty(t, f.recorder.dispatched)
+					return
+				}
+				require.NoError(t, err)
+				require.IsType(t, action.ok, response)
+			})
+		}
+	}
+}
+
 func TestApplyAgentInteractionResponse(t *testing.T) {
 	t.Parallel()
 
@@ -2009,12 +2107,39 @@ func TestValidateAgentQuestionResponse(t *testing.T) {
 				return &openapiv1.AgentInteractionResponseRequest{Decision: &decision}
 			}(),
 		},
+		{
+			name:        "skip of a permission other than a browser write",
+			interaction: ir.AgentInteraction{Kind: ir.AgentInteractionPermission, Permission: "edit"},
+			body: func() *openapiv1.AgentInteractionResponseRequest {
+				decision := openapiv1.AgentInteractionResponseRequestDecisionSkip
+				return &openapiv1.AgentInteractionResponseRequest{Decision: &decision}
+			}(),
+		},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			require.Error(t, validateAgentInteractionResponse(test.interaction, test.body))
 		})
 	}
+}
+
+// A browser write may be skipped: the step goes on without running the
+// operation that would send it.
+func TestApplyAgentInteractionSkipsABrowserWrite(t *testing.T) {
+	t.Parallel()
+
+	node := &ir.Node{Status: ir.NodeWaiting, AgentSession: &ir.AgentSession{
+		State: ir.AgentSessionWaiting,
+		Interactions: []ir.AgentInteraction{{
+			ID: "ask-2-1", Kind: ir.AgentInteractionPermission, Status: ir.AgentInteractionPending,
+			Permission: ir.AgentPermissionBrowserWrite, Patterns: []string{"POST https://x/deals? {amount}"},
+		}},
+	}}
+	decision := openapiv1.AgentInteractionResponseRequestDecisionSkip
+	require.NoError(t, applyAgentInteractionResponse(t.Context(), node, "ask-2-1", &openapiv1.AgentInteractionResponseRequest{Decision: &decision}))
+	assert.Equal(t, ir.AgentInteractionAnswered, node.AgentSession.Interactions[0].Status)
+	assert.Equal(t, ir.AgentDecisionSkip, node.AgentSession.Interactions[0].Decision)
+	assert.Equal(t, ir.NodeNotStarted, node.Status, "the step runs again to apply the answer")
 }
 
 func TestApplyAgentInteractionRejectsPermission(t *testing.T) {
@@ -2065,8 +2190,9 @@ func TestBrowserSessionWaiting(t *testing.T) {
 		w.WriteHeader(http.StatusServiceUnavailable)
 	}))
 	t.Cleanup(failing.Close)
-	closed := httptest.NewServer(http.NotFoundHandler())
-	closed.Close()
+	// Nothing can listen on port 0. A port freed by a closed server is not
+	// used, since a concurrent test may bind it again.
+	const unreachable = "http://127.0.0.1:0"
 
 	now := time.Now()
 	for _, test := range []struct {
@@ -2078,7 +2204,7 @@ func TestBrowserSessionWaiting(t *testing.T) {
 		{name: "open", record: &browserhost.Record{State: browserhost.StateDetached, Deadline: now.Add(time.Hour), CDPURL: devtools.URL}, want: true},
 		{name: "no record"},
 		{name: "expired", record: &browserhost.Record{State: browserhost.StateDetached, Deadline: now.Add(-time.Minute), CDPURL: devtools.URL}},
-		{name: "unreachable", record: &browserhost.Record{State: browserhost.StateDetached, Deadline: now.Add(time.Hour), CDPURL: closed.URL}},
+		{name: "unreachable", record: &browserhost.Record{State: browserhost.StateDetached, Deadline: now.Add(time.Hour), CDPURL: unreachable}},
 		{name: "running", record: &browserhost.Record{State: browserhost.StateRunning, Deadline: now.Add(time.Hour), CDPURL: devtools.URL}},
 		{name: "unknown", record: &browserhost.Record{State: browserhost.StateDetached, Deadline: now.Add(time.Hour), CDPURL: failing.URL}, wantErr: true},
 	} {
@@ -2087,7 +2213,7 @@ func TestBrowserSessionWaiting(t *testing.T) {
 			dataDir := t.TempDir()
 			if test.record != nil {
 				record := *test.record
-				record.ID = browserhost.RecordID("run-1", "login")
+				record.ID = browserhost.RecordID("run-1", "", "login")
 				require.NoError(t, browserhost.NewStore(filepath.Join(dataDir, browserhost.DataDirName)).Save(record))
 			}
 			waiting, err := browserSessionWaiting(t.Context(), dataDir, "run-1", "login", now)

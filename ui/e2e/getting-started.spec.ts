@@ -51,6 +51,13 @@ async function serveFreshInstall(page: Page) {
         ? route.fulfill({ json: { channels: [] } })
         : route.fallback()
   );
+  await page.route(
+    (url) => url.pathname === '/api/v1/api-keys',
+    (route) =>
+      route.request().method() === 'GET'
+        ? route.fulfill({ json: { apiKeys: [] } })
+        : route.fallback()
+  );
 }
 
 test('guides a fresh install through its first steps', async ({
@@ -63,7 +70,7 @@ test('guides a fresh install through its first steps', async ({
   await page.goto('/');
 
   const checklist = page.getByRole('region', { name: 'Getting started' });
-  await expect(checklist).toContainText('0 of 4 done');
+  await expect(checklist).toContainText('0 of 5 done');
   await expect(
     checklist.getByRole('link', { name: 'Open the retry example' })
   ).toHaveAttribute('href', '/dags/example-06-retry-on-failure');

@@ -59,6 +59,7 @@ type DispatchTask struct {
 	ProfileName    string
 	DefinitionID   string
 	TriggerActor   string
+	TriggerType    ir.TriggerType
 
 	PreviousStatus *ir.DAGRunStatus
 
@@ -66,15 +67,31 @@ type DispatchTask struct {
 	BaseConfigWorkspace *string
 	Labels              string
 	ScheduleTime        string
-	SourceFile          string
-	SourceWorkDir       string
+	// ScheduleWindow is the window the slot at ScheduleTime owns.
+	ScheduleWindow ir.ScheduleWindow
+	// Dates are the run's dates, or nil when the run resolves them as it
+	// starts.
+	Dates         []ir.DateValue
+	SourceFile    string
+	SourceWorkDir string
 
 	WorkerSelector map[string]string
+	// TargetNodes are the node names the run is narrowed to (RFC 013).
+	TargetNodes []string
+	// BoundNode names the worker node the run is bound to (RFC 013), which
+	// TargetWorkerID names too.
+	BoundNode string
+	// NodeStep names the command step with nodes of Definition that the run
+	// runs alone, or is empty.
+	NodeStep string
 
 	// HoldUntil is set when the task was accepted with no healthy worker
 	// matching it. Until then the task waits for one to register; after it
 	// the coordinator fails the run instead.
 	HoldUntil time.Time
+	// NeedsConnectionTokens is set when the run's DAG declares connections,
+	// so only a worker that asks for connection tokens may claim the task.
+	NeedsConnectionTokens bool `json:",omitempty"`
 
 	ExternalStepRetry   bool
 	IncludeDownstream   bool

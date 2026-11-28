@@ -47,17 +47,38 @@ DAG params. The sub-DAG's declared outputs (`output:`) are JSON-encoded and
 returned to the model as the tool result content, in a `tool` role message
 addressed to the tool call's ID. The loop then sends another request
 including that tool result, repeating until a response has no tool calls.
+The sub-DAG-run gets the arguments as one JSON object of strings, so a quote
+or a space in a value cannot add or change a param.
 
-A tool call naming a DAG outside `with.tools`, or whose sub-DAG-run itself
-fails, is not fatal to the step: the result content reports the problem to
-the model (`tool "<name>" not found`, or the execution error), and the loop
-continues to request another response.
+A tool call naming a DAG outside `with.tools`, passing an argument that the
+tool's schema does not list, or whose sub-DAG-run itself fails, is not fatal
+to the step: the result content reports the problem to the model
+(`tool "<name>" not found`, `tool "<name>" has no input "<argument>"`, or the
+execution error), and the loop continues to request another response. An
+argument that the schema does not list starts no sub-DAG-run.
 
 `with.max_tool_iterations` bounds how many such request/tool-call rounds
 run, default 10. Reaching the limit does not fail the step: it is a second,
 equally successful termination path alongside the model responding with no
 further tool calls. A step with `output_schema` is the exception; see
 below.
+
+A tool DAG must not evaluate text that the model sets. The step fails when
+it starts if a command or a script of a tool DAG writes an input as
+`${params.NAME}`, `${env.NAME}`, `${params}`, `"${NAME}"`, or a JSON path
+such as `${NAME.field}` or `$NAME.field`, or as `$NAME` unless the command
+is that of a local command step that a POSIX or Nix shell runs. So `$NAME`
+fails the step in the command of an SSH, container or other non-local step.
+A JSON path counts only when it parses as jq, since Dagu
+leaves any other one to the shell. It also fails if a command precondition,
+or a param or precondition `eval`, reads an input in any of these forms. An
+env entry whose value reads an input counts as an input. When the items or
+the key of a `foreach` read an input, `${foreach.<as>}`, its fields and
+`${foreach.key}` count as inputs in its body. A local command that a POSIX
+or Nix shell runs reads the input as a shell variable instead, such as
+`"$CITY"`, and a `foreach` body reads an item through a step env entry, such as
+`VALUE: ${foreach.item}` read as `"$VALUE"`. The check reads the tool DAG as
+its YAML defines it, also when the run is queued, retried or restarted.
 
 ### Structured output
 
@@ -93,6 +114,48 @@ not run. Reaching `with.max_tool_iterations` without an answer fails that
 model, like an unusable answer: the next `with.model` entry starts over,
 and the step fails when no model is left.
 
+### Files
+
+`with.files` names the files the model reads with the prompt: one path or
+glob pattern, several of them as a list or one per line, or a list an
+earlier step published, such as the emails `mail.search` found with
+`save_attachments: true`. A leading `~` is the home directory, and a
+relative path is under the step's working directory. Each file is read
+once, in the order named, before any request.
+
+A text file (`.txt`, `.md`, `.csv`, `.tsv`, `.json`, `.jsonl`, `.yaml`,
+`.yml`, `.xml`, `.html`, `.htm`, `.log`), a Word document (`.docx`) and an
+Excel workbook (`.xlsx`, `.xlsm`) are given as text, a paragraph or row a
+line; a text file in Shift_JIS is decoded, a UTF-8 byte order mark is
+dropped, and one that is neither UTF-8 nor Shift_JIS fails as `the text
+file could not be read`. A PDF is given page by page, and a page without
+text of its own, such as a scan, is rendered to an image. An image file
+(PNG, JPEG, GIF, WebP) is given as an image, scaled down to a long edge of
+1568 pixels when larger. Files of other kinds, a file over 50 MB, a
+missing file, and a pattern matching nothing fail the step before any
+request.
+
+The text goes ahead of the step's last user message, each file in a
+`<file name="…">` block, a PDF's pages set apart by `--- page N ---`
+lines; the images go with that message, in the order they are named, and
+the text names each by its place: `[Image 1 is receipt.png.]`, or
+`--- page 2: image 1 ---` for a scanned page. Together the files may hold
+up to `with.max_file_chars` characters of text, 1,000,000 by default, and
+50 images. `max_file_chars` is a positive integer; set it to what the
+model's context window holds, as 1,000,000 characters is about 250K
+tokens of English but 500K or more of Japanese. More text than that fails
+the step before any request, naming both counts and `max_file_chars`.
+
+When a provider refuses the request for its length, the step fails with
+the provider's error followed by `; the files held N characters of text`,
+so the work can be split across steps. The step does not retry such a
+refusal.
+
+The session keeps the text, so a later step of the session still reads it;
+the images go with the one request and are not kept. A push-back resends
+the feedback without the files. `files` and `max_file_chars` are refused in
+a DAG-level `llm` block, since they belong with the prompt they go with.
+
 ## Errors
 
 `dagu validate` rejects missing prompt/message input and a configured
@@ -124,6 +187,27 @@ steps:
       base_url: http://localhost:8080
       prompt: Summarize the supplied text.
       stream: false
+```
+
+Reading an invoice, PDF or photographed, into typed values:
+
+```yaml
+steps:
+  - id: read
+    action: chat.completion
+    with:
+      provider: local
+      model: local-model
+      base_url: http://localhost:8080
+      prompt: Read the invoice and give its number, date, and total.
+      files: ~/Downloads/invoice-*.pdf
+    output_schema:
+      type: object
+      properties:
+        number: {type: string}
+        date: {type: string}
+        total: {type: number}
+      required: [number]
 ```
 
 Structured output, published as step outputs:

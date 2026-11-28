@@ -15,11 +15,14 @@ import { AppBarContext } from '@/contexts/AppBarContext';
 import { ConfigContext, type Config } from '@/contexts/ConfigContext';
 import { SearchStateProvider } from '@/contexts/SearchStateContext';
 import {
+  RestartPolicy,
+  Status,
   ViewSortField,
   ViewSortOrder,
   ViewSpecType,
   ViewWorkspaceScope,
 } from '@/api/v1/schema';
+import { ACTIVITY_WINDOW_SECONDS } from '@/features/dags/components/dag-list/activityBarsModel';
 import { useQuery } from '@/hooks/api';
 import type { View, ViewSpec } from '@/hooks/useViews';
 import {
@@ -37,8 +40,8 @@ const {
   createViewMock,
   deleteResultsMock,
   deleteViewMock,
+  feedState,
   listMutateMock,
-  renameErrorMock,
   sharedWorkflowViewState,
   showErrorMock,
   updateViewMock,
@@ -52,8 +55,8 @@ const {
   createViewMock: vi.fn(),
   deleteResultsMock: vi.fn(),
   deleteViewMock: vi.fn(),
+  feedState: { current: undefined as unknown },
   listMutateMock: vi.fn(),
-  renameErrorMock: vi.fn(),
   sharedWorkflowViewState: { views: [] as View[] },
   showErrorMock: vi.fn(),
   updateViewMock: vi.fn(),
@@ -91,23 +94,6 @@ vi.mock('@/hooks/useViews', () => ({
   }),
 }));
 
-vi.mock('@/features/dags/components/dag-details', () => ({
-  DAGDetailsModal: ({
-    fileName,
-    onClose,
-  }: {
-    fileName: string;
-    onClose: () => void;
-  }) => (
-    <div role="dialog">
-      Workflow modal for {fileName}
-      <button type="button" onClick={onClose}>
-        Close workflow
-      </button>
-    </div>
-  ),
-}));
-
 vi.mock('@/features/dags/components/dag-editor', () => ({
   DAGErrors: () => null,
 }));
@@ -115,12 +101,12 @@ vi.mock('@/features/dags/components/dag-editor', () => ({
 vi.mock('@/features/dags/components/dag-list', () => ({
   DAGTable: ({
     dags,
+    activity,
     searchText,
     handleSearchTextChange,
     activeOnly,
     handleActiveOnlyChange,
-    selectedDAG,
-    onSelectDAG,
+    isRequestFiltered,
     activeWorkflowViewId,
     workflowViewError,
     onSaveWorkflowView,
@@ -131,20 +117,21 @@ vi.mock('@/features/dags/components/dag-list', () => ({
     onSetPinnedWorkflowView,
     onDeleteWorkflowView,
     onDeleteDAGs,
-    onRenameDAG,
     onSetDAGPinned,
+    onSetDAGsPinned,
+    canEditDAG,
     canPinDAG,
   }: {
     dags: Array<{
       fileName: string;
       dag: { name: string; workspace?: string };
     }>;
+    activity?: ReadonlyMap<string, { runs: unknown[] }>;
     searchText: string;
     handleSearchTextChange: (value: string) => void;
     activeOnly: boolean;
     handleActiveOnlyChange: (value: boolean) => void;
-    selectedDAG?: string | null;
-    onSelectDAG?: (fileName: string, title: string) => void;
+    isRequestFiltered: boolean;
     activeWorkflowViewId: string | null;
     workflowViewError?: string | null;
     onSaveWorkflowView: (
@@ -161,8 +148,12 @@ vi.mock('@/features/dags/components/dag-list', () => ({
     onDeleteDAGs: (
       fileNames: string[]
     ) => Promise<Array<{ fileName: string; error?: string }>>;
-    onRenameDAG: (fileName: string, newFileName: string) => Promise<void>;
     onSetDAGPinned: (fileName: string, pinned: boolean) => Promise<void>;
+    onSetDAGsPinned: (fileNames: string[], pinned: boolean) => Promise<void>;
+    canEditDAG?: (dag: {
+      fileName: string;
+      dag: { name: string; workspace?: string };
+    }) => boolean;
     canPinDAG?: (dag: {
       fileName: string;
       dag: { name: string; workspace?: string };
@@ -181,17 +172,10 @@ vi.mock('@/features/dags/components/dag-list', () => ({
       >
         Active only
       </button>
-      <button
-        type="button"
-        aria-pressed={selectedDAG === 'demo.yaml'}
-        onClick={() => onSelectDAG?.('demo.yaml', 'demo')}
-      >
-        Open demo workflow
-      </button>
-      <span data-testid="selected-dag">{selectedDAG ?? 'none'}</span>
       <span data-testid="active-workflow-view">
         {activeWorkflowViewId ?? 'none'}
       </span>
+      <span data-testid="request-filtered">{String(isRequestFiltered)}</span>
       {workflowViewError && <div role="alert">{workflowViewError}</div>}
       <button
         type="button"
@@ -253,14 +237,6 @@ vi.mock('@/features/dags/components/dag-list', () => ({
       </button>
       <button
         type="button"
-        onClick={() =>
-          void onRenameDAG('demo.yaml', 'renamed.yaml').catch(renameErrorMock)
-        }
-      >
-        Rename demo workflow
-      </button>
-      <button
-        type="button"
         onClick={() => void onSetDAGPinned('demo.yaml', true)}
       >
         Pin demo workflow
@@ -271,9 +247,34 @@ vi.mock('@/features/dags/components/dag-list', () => ({
       >
         Unpin demo workflow
       </button>
+      <button
+        type="button"
+        onClick={() =>
+          void onSetDAGsPinned(
+            [
+              'one.yaml',
+              'two.yaml',
+              'three.yaml',
+              'four.yaml',
+              'five.yaml',
+              'six.yaml',
+            ],
+            true
+          )
+        }
+      >
+        Pin workflow batch
+      </button>
       <ul>
         {dags.map((dag) => (
-          <li key={dag.fileName} data-can-pin={String(canPinDAG?.(dag))}>
+          <li
+            key={dag.fileName}
+            data-can-edit={String(canEditDAG?.(dag))}
+            data-can-pin={String(canPinDAG?.(dag))}
+            data-activity-runs={String(
+              activity?.get(dag.fileName)?.runs.length ?? 'none'
+            )}
+          >
             {dag.fileName}
           </li>
         ))}
@@ -286,18 +287,26 @@ vi.mock('@/features/dags/components/dag-list/DAGListHeader', () => ({
   default: () => null,
 }));
 
-vi.mock('@/hooks/api', () => ({
-  useQuery: vi.fn(),
-  useClient: () => ({
+// The app's client is one object for the whole session; so is this one.
+vi.mock('@/hooks/api', () => {
+  const client = {
     DELETE: clientDeleteMock,
     GET: clientGetMock,
     POST: clientPostMock,
     PUT: clientPutMock,
-  }),
-}));
+  };
+  return { useQuery: vi.fn(), useClient: () => client };
+});
 
 vi.mock('@/hooks/useDAGsListSSE', () => ({
   useDAGsListSSE: () => ({
+    isConnected: true,
+    shouldUseFallback: false,
+  }),
+}));
+
+vi.mock('@/hooks/useDAGRunChangesSSE', () => ({
+  useDAGRunChangesSSE: () => ({
     isConnected: true,
     shouldUseFallback: false,
   }),
@@ -319,6 +328,7 @@ type DagsPageResponse = {
     fileName: string;
     dag: {
       name: string;
+      restartPolicy?: RestartPolicy;
     };
     latestDAGRun: Record<string, unknown>;
   }>;
@@ -361,8 +371,12 @@ function makeConfig(overrides: Partial<Config> = {}): Config {
     updateAvailable: false,
     latestVersion: '',
     upgradeCommand: '',
+    installMethod: 'binary',
     restartRequired: false,
     restartCommand: '',
+    restartStopsRuns: false,
+    restartCanKeepRuns: false,
+    webUpgradeAvailable: false,
     permissions: {
       writeDags: true,
       runDags: true,
@@ -387,7 +401,12 @@ function makeConfig(overrides: Partial<Config> = {}): Config {
 
 function LocationProbe() {
   const location = useLocation();
-  return <output data-testid="location-search">{location.search}</output>;
+  return (
+    <>
+      <output data-testid="location-path">{location.pathname}</output>
+      <output data-testid="location-search">{location.search}</output>
+    </>
+  );
 }
 
 function DagsPageHarness({
@@ -473,6 +492,16 @@ describe('DagsPage', () => {
     clientDeleteMock.mockResolvedValue({});
     deleteResultsMock.mockReset();
     clientGetMock.mockReset();
+    // The activity of the rows is empty unless a test answers it.
+    clientGetMock.mockImplementation(async (path: string) =>
+      path === '/dag-list-activity'
+        ? {
+            data: { dags: [], errors: [], readAt: '2026-11-25T00:00:00.000Z' },
+            response: { status: 200 },
+          }
+        : undefined
+    );
+    feedState.current = undefined;
     clientPostMock.mockReset();
     clientPostMock.mockResolvedValue({});
     clientPutMock.mockReset();
@@ -481,7 +510,6 @@ describe('DagsPage', () => {
     showErrorMock.mockReset();
     workspaceWriteCheckMock.mockReset();
     workspaceWriteCheckMock.mockReturnValue(true);
-    renameErrorMock.mockReset();
     sharedWorkflowViewState.views = [];
     createViewMock.mockReset();
     updateViewMock.mockReset();
@@ -567,6 +595,10 @@ describe('DagsPage', () => {
         };
       }
 
+      if (path === '/dag-run-changes') {
+        return { data: feedState.current, isLoading: false, mutate: vi.fn() };
+      }
+
       if (path === '/dags') {
         const query = (
           init as {
@@ -628,6 +660,25 @@ describe('DagsPage', () => {
     );
 
     expect(screen.getByRole('textbox', { name: 'Search DAGs' })).toHaveFocus();
+  });
+
+  // The table judges the rows on screen by the filter of their request,
+  // which follows the typed filter after a delay.
+  it('tells the table the filter of the request, not the typed one', async () => {
+    renderPage();
+    const filtered = () => screen.getByTestId('request-filtered').textContent;
+
+    await act(async () => {
+      fireEvent.change(screen.getByRole('textbox', { name: 'Search DAGs' }), {
+        target: { value: 'demo' },
+      });
+    });
+    expect(filtered()).toBe('false');
+
+    await act(async () => {
+      vi.advanceTimersByTime(500);
+    });
+    expect(filtered()).toBe('true');
   });
 
   it('uses the Workflows app bar title', () => {
@@ -986,9 +1037,6 @@ describe('DagsPage', () => {
   it('deletes selected workflows through the existing DAG endpoint', async () => {
     renderPage();
 
-    fireEvent.click(screen.getByRole('button', { name: 'Open demo workflow' }));
-    expect(screen.getByTestId('selected-dag')).toHaveTextContent('demo.yaml');
-
     await act(async () => {
       fireEvent.click(
         screen.getByRole('button', { name: 'Delete demo workflow' })
@@ -1001,19 +1049,16 @@ describe('DagsPage', () => {
         query: { remoteNode: 'remote-a' },
       },
     });
-    expect(screen.getByTestId('selected-dag')).toHaveTextContent('none');
     expect(deleteResultsMock).toHaveBeenCalledWith([
       { fileName: 'demo.yaml', error: undefined },
     ]);
   });
 
-  it('returns the individual delete error without clearing the selection', async () => {
+  it('returns the individual delete error', async () => {
     clientDeleteMock.mockResolvedValueOnce({
       error: { message: 'workflow is read-only' },
     });
     renderPage();
-    fireEvent.click(screen.getByRole('button', { name: 'Open demo workflow' }));
-
     await act(async () => {
       fireEvent.click(
         screen.getByRole('button', { name: 'Delete demo workflow' })
@@ -1023,7 +1068,6 @@ describe('DagsPage', () => {
     expect(deleteResultsMock).toHaveBeenCalledWith([
       { fileName: 'demo.yaml', error: 'workflow is read-only' },
     ]);
-    expect(screen.getByTestId('selected-dag')).toHaveTextContent('demo.yaml');
   });
 
   it('limits concurrent workflow deletion requests', async () => {
@@ -1055,30 +1099,6 @@ describe('DagsPage', () => {
     expect(deleteResultsMock).toHaveBeenCalledOnce();
   });
 
-  it('renames workflows through the existing DAG endpoint', async () => {
-    renderPage();
-
-    fireEvent.click(screen.getByRole('button', { name: 'Open demo workflow' }));
-    expect(screen.getByTestId('selected-dag')).toHaveTextContent('demo.yaml');
-
-    await act(async () => {
-      fireEvent.click(
-        screen.getByRole('button', { name: 'Rename demo workflow' })
-      );
-    });
-
-    expect(clientPostMock).toHaveBeenCalledWith('/dags/{fileName}/rename', {
-      params: {
-        path: { fileName: 'demo.yaml' },
-        query: { remoteNode: 'remote-a' },
-      },
-      body: { newFileName: 'renamed.yaml' },
-    });
-    expect(screen.getByTestId('selected-dag')).toHaveTextContent(
-      'renamed.yaml'
-    );
-  });
-
   it('pins and unpins workflows through the pin endpoint', async () => {
     renderPage();
     const request = {
@@ -1107,8 +1127,36 @@ describe('DagsPage', () => {
     );
   });
 
+  it('limits concurrent group pin requests', async () => {
+    const pendingPins: Array<(value: object) => void> = [];
+    clientPutMock.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          pendingPins.push(resolve);
+        })
+    );
+    renderPage();
+    const reloadsBefore = listMutateMock.mock.calls.length;
+
+    fireEvent.click(screen.getByRole('button', { name: 'Pin workflow batch' }));
+    expect(clientPutMock).toHaveBeenCalledTimes(5);
+
+    await act(async () => {
+      pendingPins.splice(0).forEach((resolve) => resolve({}));
+      await Promise.resolve();
+    });
+    expect(clientPutMock).toHaveBeenCalledTimes(6);
+
+    await act(async () => {
+      pendingPins.splice(0).forEach((resolve) => resolve({}));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(listMutateMock).toHaveBeenCalledTimes(reloadsBefore + 1);
+  });
+
   // In an all-workspaces view, write access differs between workflows.
-  it('checks pin permission against each workflow workspace', () => {
+  it('checks edit and pin permission against each workflow workspace', () => {
     dagsPageResponse.dags = [
       { fileName: 'demo.yaml', dag: { name: 'demo' }, latestDAGRun: {} },
       {
@@ -1122,14 +1170,13 @@ describe('DagsPage', () => {
     );
     renderPage();
 
-    expect(screen.getByText('ops.yaml')).toHaveAttribute(
-      'data-can-pin',
-      'true'
-    );
-    expect(screen.getByText('demo.yaml')).toHaveAttribute(
-      'data-can-pin',
-      'false'
-    );
+    for (const permission of ['data-can-edit', 'data-can-pin']) {
+      expect(screen.getByText('ops.yaml')).toHaveAttribute(permission, 'true');
+      expect(screen.getByText('demo.yaml')).toHaveAttribute(
+        permission,
+        'false'
+      );
+    }
   });
 
   it('surfaces workflow pin errors without reloading the list', async () => {
@@ -1152,94 +1199,44 @@ describe('DagsPage', () => {
     expect(listMutateMock).toHaveBeenCalledTimes(reloadsBefore);
   });
 
-  it('surfaces workflow rename errors', async () => {
-    clientPostMock.mockResolvedValueOnce({
-      error: { message: 'name already exists' },
-    });
-    renderPage();
+  // The preview of an older version had a ?peek link.
+  it('opens the workflow page of a ?peek link', () => {
+    renderPage(vi.fn(), '/dags?view=all&peek=demo.yaml');
 
-    await act(async () => {
-      fireEvent.click(
-        screen.getByRole('button', { name: 'Rename demo workflow' })
-      );
-    });
-
-    expect(renameErrorMock).toHaveBeenCalledWith(
-      expect.objectContaining({ message: 'name already exists' })
+    expect(screen.getByTestId('location-path')).toHaveTextContent(
+      '/dags/demo.yaml'
     );
   });
 
-  it('opens workflow details in the page-level modal when a table row is selected', () => {
-    renderPage();
+  it('drops the peek when the workspace scope changes', () => {
+    const { rerender } = renderPage(vi.fn(), '/dags?view=all&peek=demo.yaml');
 
-    fireEvent.click(screen.getByRole('button', { name: 'Open demo workflow' }));
-
-    expect(screen.getByRole('dialog')).toHaveTextContent(
-      'Workflow modal for demo.yaml'
-    );
-    expect(
-      screen.getByRole('button', { name: 'Open demo workflow' })
-    ).toHaveAttribute('aria-pressed', 'true');
-    expect(screen.getByTestId('location-search')).toHaveTextContent(
-      '?selectedDAG=demo.yaml'
-    );
-  });
-
-  it('restores and closes workflow details from the URL', () => {
-    renderPage(vi.fn(), '/dags?selectedDAG=demo.yaml');
-
-    expect(screen.getByRole('dialog')).toHaveTextContent(
-      'Workflow modal for demo.yaml'
-    );
-    fireEvent.click(screen.getByRole('button', { name: 'Close workflow' }));
-    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
-    expect(screen.getByTestId('location-search')).toHaveTextContent('');
-  });
-
-  it('closes workflow details and removes its URL state when the workspace changes', () => {
-    function WorkspaceSwitchHarness() {
-      const [workspaceSelection, setWorkspaceSelection] =
-        React.useState<WorkspaceSelection>({
-          kind: WorkspaceKind.all,
-        });
-
-      return (
-        <>
-          <button
-            type="button"
-            onClick={() =>
-              setWorkspaceSelection({
-                kind: WorkspaceKind.workspace,
-                workspace: 'production',
-              })
-            }
-          >
-            Switch workspace
-          </button>
-          <DagsPageHarness
-            setTitle={vi.fn()}
-            workspaceSelection={workspaceSelection}
-          />
-        </>
-      );
-    }
-
-    render(
-      <MemoryRouter initialEntries={['/dags?selectedDAG=demo.yaml']}>
+    rerender(
+      <MemoryRouter initialEntries={['/dags?view=all&peek=demo.yaml']}>
         <LocationProbe />
-        <WorkspaceSwitchHarness />
+        <DagsPageHarness
+          setTitle={vi.fn()}
+          workspaceSelection={{
+            kind: WorkspaceKind.workspace,
+            workspace: 'ops',
+          }}
+        />
       </MemoryRouter>
     );
 
-    expect(screen.getByRole('dialog')).toHaveTextContent(
-      'Workflow modal for demo.yaml'
-    );
-
-    fireEvent.click(screen.getByRole('button', { name: 'Switch workspace' }));
-
+    expect(screen.getByTestId('location-search')).not.toHaveTextContent('peek');
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
-    expect(screen.getByTestId('location-search')).not.toHaveTextContent(
-      'selectedDAG'
+  });
+
+  // Links from before the workflow page replaced the side panel.
+  it('opens the workflow of a legacy ?selectedDAG link on its page', () => {
+    renderPage(vi.fn(), '/dags?selectedDAG=demo.yaml');
+
+    expect(screen.getByTestId('location-path')).toHaveTextContent(
+      '/dags/demo.yaml'
+    );
+    expect(screen.getByTestId('location-search')).toHaveTextContent(
+      '?remoteNode=remote-a'
     );
   });
 
@@ -1263,7 +1260,7 @@ describe('DagsPage', () => {
         prevPage: 0,
       },
     };
-    clientGetMock.mockResolvedValueOnce({
+    const nextPage = {
       data: {
         dags: [
           {
@@ -1283,7 +1280,12 @@ describe('DagsPage', () => {
           prevPage: 1,
         },
       },
-    });
+    };
+    // The activity of the rows reads through the same client.
+    const answerActivity = clientGetMock.getMockImplementation();
+    clientGetMock.mockImplementation(async (path: string, init: unknown) =>
+      path === '/dags' ? nextPage : answerActivity?.(path, init)
+    );
 
     renderPage();
 
@@ -1311,5 +1313,311 @@ describe('DagsPage', () => {
         },
       })
     );
+  });
+
+  // The rows draw their activity. The list reads it in requests that name the
+  // rows, and reads again the rows that the change feed names.
+  describe('activity of the rows', () => {
+    const READ_AT = '2026-11-25T00:00:10.000Z';
+    const dagFile = (name: string, restartPolicy?: RestartPolicy) => ({
+      fileName: `${name}.yaml`,
+      dag: { name, restartPolicy },
+      latestDAGRun: {},
+    });
+    const activityOf = (fileName: string, runs: number) => ({
+      fileName,
+      activity: {
+        runs: Array.from({ length: runs }, (_, index) => ({
+          dagRunId: `${fileName}-${index}`,
+          status: Status.Success,
+          startedAt: '2026-11-25T00:00:00Z',
+        })),
+        truncated: false,
+      },
+    });
+    const runsOf = (fileName: string) =>
+      screen.getByText(fileName).getAttribute('data-activity-runs');
+    const settle = async () => {
+      for (let tick = 0; tick < 10; tick++) await Promise.resolve();
+    };
+    type ActivityInit = {
+      params: { query: { fileName: string[]; window: number } };
+    };
+    // The runs of each workflow that the activity requests answer with.
+    let runs: Record<string, number> = {};
+    const answerActivity = (init: ActivityInit) => ({
+      data: {
+        dags: init.params.query.fileName.map((fileName) =>
+          activityOf(fileName, runs[fileName] ?? 0)
+        ),
+        errors: [],
+        readAt: READ_AT,
+      },
+      response: { status: 200 },
+    });
+    const activityReads = () =>
+      clientGetMock.mock.calls
+        .filter(([path]) => path === '/dag-list-activity')
+        .map(([, init]) => (init as ActivityInit).params.query);
+    const renderSettled = async () => {
+      const view = renderPage();
+      await act(settle);
+      return view;
+    };
+    // The list has a second page, next.yaml.
+    const answerNextPage = () => {
+      dagsPageResponse.pagination = {
+        totalRecords: 2,
+        currentPage: 1,
+        totalPages: 2,
+        nextPage: 2,
+        prevPage: 0,
+      };
+      clientGetMock.mockImplementation(async (path: string, init: unknown) =>
+        path === '/dags'
+          ? {
+              data: {
+                dags: [dagFile('next')],
+                errors: [],
+                pagination: {
+                  totalRecords: 2,
+                  currentPage: 2,
+                  totalPages: 2,
+                  nextPage: 0,
+                  prevPage: 1,
+                },
+              },
+            }
+          : answerActivity(init as ActivityInit)
+      );
+    };
+    const loadMore = async () => {
+      await act(async () => {
+        fireEvent.click(
+          screen.getByRole('button', { name: 'Load more workflows' })
+        );
+        await settle();
+      });
+      await act(settle);
+    };
+
+    beforeEach(() => {
+      runs = {};
+      clientGetMock.mockImplementation(async (path: string, init: unknown) =>
+        path === '/dag-list-activity'
+          ? answerActivity(init as ActivityInit)
+          : undefined
+      );
+    });
+
+    it('asks the activity of the listed workflows', async () => {
+      await renderSettled();
+
+      expect(activityReads()).toEqual([
+        {
+          fileName: ['demo.yaml'],
+          window: ACTIVITY_WINDOW_SECONDS,
+          remoteNode: 'remote-a',
+        },
+      ]);
+    });
+
+    it('joins the activity to the rows by file name', async () => {
+      dagsPageResponse.dags = [dagFile('demo'), dagFile('other')];
+      runs = { 'demo.yaml': 2, 'other.yaml': 1 };
+
+      await renderSettled();
+
+      expect(runsOf('demo.yaml')).toBe('2');
+      expect(runsOf('other.yaml')).toBe('1');
+    });
+
+    it('shows the rows without activity when its request fails', async () => {
+      clientGetMock.mockImplementation(async () => ({
+        error: { code: 'internal_error', message: 'activity failed' },
+        response: { status: 500 },
+      }));
+
+      await renderSettled();
+
+      expect(screen.getByText('demo.yaml')).toBeVisible();
+      expect(runsOf('demo.yaml')).toBe('none');
+    });
+
+    // A service workflow draws its run history from the same activity read.
+    it('asks the activity of service workflows too', async () => {
+      dagsPageResponse.dags = [
+        dagFile('demo'),
+        dagFile('keeper', RestartPolicy.always),
+      ];
+
+      await renderSettled();
+
+      expect(activityReads().map((query) => query.fileName)).toEqual([
+        ['demo.yaml', 'keeper.yaml'],
+      ]);
+    });
+
+    it('reads the rows of a later page once', async () => {
+      runs = { 'next.yaml': 3 };
+      answerNextPage();
+      await renderSettled();
+
+      await loadMore();
+
+      expect(runsOf('next.yaml')).toBe('3');
+      expect(activityReads().map((query) => query.fileName)).toEqual([
+        ['demo.yaml'],
+        ['next.yaml'],
+      ]);
+    });
+
+    // All loaded pages are live: the feed names a row of a later page, and
+    // only that row is read again.
+    it('reads again a row of a later page that the feed names', async () => {
+      runs = { 'next.yaml': 3 };
+      answerNextPage();
+      const view = await renderSettled();
+      await loadMore();
+
+      runs = { 'next.yaml': 4 };
+      feedState.current = {
+        since: '2026-11-25T00:00:00.000Z',
+        readAt: '2026-11-25T00:00:30.000Z',
+        changes: [
+          { fileName: 'next.yaml', changedAt: '2026-11-25T00:00:20.000Z' },
+        ],
+      };
+      view.rerender(
+        <MemoryRouter initialEntries={['/dags']}>
+          <LocationProbe />
+          <DagsPageHarness
+            setTitle={vi.fn()}
+            workspaceSelection={{ kind: WorkspaceKind.all }}
+          />
+        </MemoryRouter>
+      );
+      await act(settle);
+
+      expect(activityReads().map((query) => query.fileName)).toEqual([
+        ['demo.yaml'],
+        ['next.yaml'],
+        ['next.yaml'],
+      ]);
+      expect(runsOf('next.yaml')).toBe('4');
+    });
+  });
+
+  // The first page is live and the next pages are read once. A workflow that
+  // starts a run moves to the first page under a last run sort and pushes the
+  // last workflow of that page onto the next one, which must then show it.
+  describe('pages after the first', () => {
+    const dagFile = (name: string) => ({
+      fileName: `${name}.yaml`,
+      dag: { name },
+      latestDAGRun: {},
+    });
+    const pagination = (currentPage: number) => ({
+      totalRecords: 4,
+      currentPage,
+      totalPages: 2,
+      nextPage: currentPage === 1 ? 2 : 0,
+      prevPage: currentPage - 1,
+    });
+    const firstPage = (names: string[]) => ({
+      dags: names.map(dagFile),
+      errors: [],
+      pagination: pagination(1),
+    });
+    const pageTwo = (names: string[]) => ({
+      data: { dags: names.map(dagFile), errors: [], pagination: pagination(2) },
+    });
+    const tree = () => (
+      <MemoryRouter initialEntries={['/dags?sort=lastRun&order=desc']}>
+        <DagsPageHarness
+          setTitle={vi.fn()}
+          workspaceSelection={{ kind: WorkspaceKind.all }}
+        />
+      </MemoryRouter>
+    );
+    const settle = async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    };
+    // Answers the reads of the next page in turn, and the activity of the
+    // rows with no run.
+    const nextPageReads = (...responses: unknown[]) =>
+      clientGetMock.mockImplementation((path: string) =>
+        path === '/dags'
+          ? responses.shift()
+          : Promise.resolve({
+              data: {
+                dags: [],
+                errors: [],
+                readAt: '2026-11-25T00:00:00.000Z',
+              },
+              response: { status: 200 },
+            })
+      );
+    const expectEveryWorkflow = () => {
+      for (const name of ['a', 'b', 'c', 'd']) {
+        expect(screen.getByText(`${name}.yaml`)).toBeVisible();
+      }
+    };
+
+    it('keeps every workflow when one crosses into the first page', async () => {
+      dagsPageResponse = firstPage(['a', 'b']);
+      nextPageReads(pageTwo(['c', 'd']), pageTwo(['b', 'c']));
+      const view = render(tree());
+
+      await act(async () => {
+        fireEvent.click(
+          screen.getByRole('button', { name: 'Load more workflows' })
+        );
+        await settle();
+      });
+      expect(screen.getByText('d.yaml')).toBeVisible();
+
+      // d starts a run: it leads the first page, and b falls to the second.
+      dagsPageResponse = firstPage(['d', 'a']);
+      await act(async () => {
+        view.rerender(tree());
+        await settle();
+      });
+
+      expectEveryWorkflow();
+    });
+
+    // A next page that was read while the first page changed holds the old
+    // order: it is read again once it arrives.
+    it('reads a page again that arrived after the first page changed', async () => {
+      dagsPageResponse = firstPage(['a', 'b']);
+      let deliver: (response: unknown) => void = () => undefined;
+      nextPageReads(
+        new Promise((resolve) => {
+          deliver = resolve;
+        }),
+        pageTwo(['b', 'c'])
+      );
+      const view = render(tree());
+
+      await act(async () => {
+        fireEvent.click(
+          screen.getByRole('button', { name: 'Load more workflows' })
+        );
+        await settle();
+      });
+      dagsPageResponse = firstPage(['d', 'a']);
+      await act(async () => {
+        view.rerender(tree());
+        await settle();
+      });
+      await act(async () => {
+        deliver(pageTwo(['c', 'd']));
+        await settle();
+      });
+
+      expectEveryWorkflow();
+    });
   });
 });

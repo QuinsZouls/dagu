@@ -4,12 +4,17 @@
 package schema
 
 import (
+	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
 	"runtime"
 	"testing"
 
+	"github.com/dagucloud/dagu/v2/internal/ir"
+	// Registers the built-in actions the parser checks steps against.
+	_ "github.com/dagucloud/dagu/v2/internal/runtime/builtin"
+	"github.com/dagucloud/dagu/v2/internal/spec"
 	"github.com/google/jsonschema-go/jsonschema"
 	"github.com/stretchr/testify/require"
 	"gopkg.in/yaml.v3"
@@ -420,6 +425,250 @@ steps:
 `,
 		},
 		{
+			name: "ActionMCPCall",
+			spec: `
+steps:
+  - action: mcp.call
+    with:
+      url: https://mcp.example.com/mcp
+      tool: scrape
+      arguments: {formats: [markdown]}
+      headers:
+        Authorization: Bearer ${TOKEN}
+      save_binary: true
+`,
+		},
+		{
+			name: "ActionMCPCallReferences",
+			spec: `
+steps:
+  - action: mcp.call
+    with:
+      url: ${MCP_URL}
+      tool: scrape
+      arguments: ${params.args}
+`,
+		},
+		{
+			name: "ActionMCPCallConnection",
+			spec: `
+steps:
+  - action: mcp.call
+    with:
+      connection: work-google
+      server: gmail
+      tool: search_threads
+`,
+		},
+		{
+			name: "RejectActionMCPCallWithoutURLOrConnection",
+			spec: `
+steps:
+  - action: mcp.call
+    with:
+      tool: scrape
+`,
+			wantErr: "did not validate",
+		},
+		{
+			name: "RejectActionMCPCallServerWithoutConnection",
+			spec: `
+steps:
+  - action: mcp.call
+    with:
+      url: https://mcp.example.com/mcp
+      server: gmail
+      tool: scrape
+`,
+			wantErr: "did not validate",
+		},
+		{
+			name: "RejectActionMCPCallMissingTool",
+			spec: `
+steps:
+  - action: mcp.call
+    with:
+      url: https://mcp.example.com/mcp
+`,
+			wantErr: "did not validate",
+		},
+		{
+			name: "RejectActionMCPCallUnknownField",
+			spec: `
+steps:
+  - action: mcp.call
+    with:
+      url: https://mcp.example.com/mcp
+      tool: scrape
+      transport: stdio
+`,
+			wantErr: "did not validate",
+		},
+		{
+			name: "ActionA2ASendReferences",
+			spec: `
+steps:
+  - action: a2a.send
+    with:
+      agent_url: ${A2A_URL}
+      message: "Diagnose ${params.PROMPT}"
+      headers:
+        Authorization: Bearer ${A2A_TOKEN}
+      return_immediately: true
+`,
+		},
+		{
+			name: "ActionA2AGetTask",
+			spec: `
+steps:
+  - action: a2a.get_task
+    with:
+      agent_url: https://agents.example.com/diag
+      task_id: ${SEND.task_id}
+      history_length: 5
+`,
+		},
+		{
+			name: "RejectActionA2ASendUnknownField",
+			spec: `
+steps:
+  - action: a2a.send
+    with:
+      agent_url: https://agents.example.com/diag
+      message: hi
+      task_id: t1
+`,
+			wantErr: "did not validate",
+		},
+		{
+			name: "RejectActionA2AGetTaskUnknownField",
+			spec: `
+steps:
+  - action: a2a.get_task
+    with:
+      agent_url: https://agents.example.com/diag
+      task_id: t1
+      message: hi
+`,
+			wantErr: "did not validate",
+		},
+		{
+			name: "ActionA2ASendMessageID",
+			spec: `
+steps:
+  - action: a2a.send
+    with:
+      agent_url: https://agents.example.com/diag
+      message: hi
+      message_id: ${DAG_RUN_ID}-delegate
+`,
+		},
+		{
+			name: "RejectActionA2ASendEmptyMessageID",
+			spec: `
+steps:
+  - action: a2a.send
+    with:
+      agent_url: https://agents.example.com/diag
+      message: hi
+      message_id: ""
+`,
+			wantErr: "did not validate",
+		},
+		{
+			name: "RejectActionA2ASendLongMessageID",
+			spec: `
+steps:
+  - action: a2a.send
+    with:
+      agent_url: https://agents.example.com/diag
+      message: hi
+      message_id: "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+`,
+			wantErr: "did not validate",
+		},
+		{
+			name: "RejectActionA2ASendControlMessageID",
+			spec: `
+steps:
+  - action: a2a.send
+    with:
+      agent_url: https://agents.example.com/diag
+      message: hi
+      message_id: "a\u0001b"
+`,
+			wantErr: "did not validate",
+		},
+		{
+			name: "RejectActionA2AQueryInURL",
+			spec: `
+steps:
+  - action: a2a.get_task
+    with:
+      agent_url: https://agents.example.com/diag?api_key=abc
+      task_id: t1
+`,
+			wantErr: "did not validate",
+		},
+		{
+			name: "RejectActionA2AHTTPURL",
+			spec: `
+steps:
+  - action: a2a.get_task
+    with:
+      agent_url: http://agents.example.com/diag
+      task_id: t1
+`,
+			wantErr: "did not validate",
+		},
+		{
+			name: "RejectActionA2AUserinfoURL",
+			spec: `
+steps:
+  - action: a2a.send
+    with:
+      agent_url: https://user:pw@agents.example.com/diag
+      message: hi
+`,
+			wantErr: "did not validate",
+		},
+		{
+			name: "RejectActionA2AIdempotencyHeader",
+			spec: `
+steps:
+  - action: a2a.send
+    with:
+      agent_url: https://agents.example.com/diag
+      message: hi
+      headers:
+        X-Idempotency-Key: k1
+`,
+			wantErr: "did not validate",
+		},
+		{
+			name: "RejectActionA2AReservedHeader",
+			spec: `
+steps:
+  - action: a2a.send
+    with:
+      agent_url: https://agents.example.com/diag
+      message: hi
+      headers:
+        content-type: text/plain
+`,
+			wantErr: "did not validate",
+		},
+		{
+			name: "RejectActionA2AGetTaskMissingTask",
+			spec: `
+steps:
+  - action: a2a.get_task
+    with:
+      agent_url: https://agents.example.com/diag
+`,
+			wantErr: "did not validate",
+		},
+		{
 			name: "ActionDagRunParallel",
 			spec: `
 steps:
@@ -515,6 +764,7 @@ steps:
       template: "Hello, {{ .name }}!"
       data:
         name: Alice
+      output: hello.txt
 `,
 		},
 		{
@@ -547,6 +797,18 @@ steps:
     with:
       template: "Hello"
       template_ref: ${env.TEMPLATE}
+`,
+			wantErr: "did not validate",
+		},
+		{
+			name: "RejectTemplateRenderUnknownField",
+			spec: `
+steps:
+  - action: template.render
+    with:
+      template: "Hello, {{ .name }}!"
+      datas:
+        name: Alice
 `,
 			wantErr: "did not validate",
 		},
@@ -724,6 +986,7 @@ steps:
       url: https://example.com/health
       status: 204
       request_timeout: 10s
+      skip_tls_verify: true
 `,
 		},
 		{
@@ -1267,6 +1530,45 @@ steps:
 `,
 		},
 		{
+			name: "BusinessDayCalendar",
+			spec: `
+calendar: jp-banking
+schedule:
+  - "0 18 * * *"
+  - expression: "0 23 * * *"
+    calendar: weekdays
+    business_days: [3, -1]
+  - expression: "0 3 * * *"
+    calendar: none
+steps:
+  - run: echo hi
+`,
+		},
+		{
+			name: "RejectCalendarOnStopSchedule",
+			spec: `
+schedule:
+  stop:
+    expression: "0 18 * * *"
+    calendar: jp-banking
+steps:
+  - run: echo hi
+`,
+			wantErr: "schedule",
+		},
+		{
+			name: "RejectBusinessDayZero",
+			spec: `
+schedule:
+  - expression: "0 18 * * *"
+    calendar: weekdays
+    business_days: [0]
+steps:
+  - run: echo hi
+`,
+			wantErr: "schedule",
+		},
+		{
 			name: "RejectTypedCronWithoutExpression",
 			spec: `
 schedule:
@@ -1566,6 +1868,35 @@ steps:
 	err := resolved.Validate(doc)
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "retry_policy")
+}
+
+// The loader reads restart_policy case-insensitively, so the schema accepts
+// what the loader accepts.
+func TestDAGSchemaRestartPolicy(t *testing.T) {
+	t.Parallel()
+
+	resolved := mustResolveDAGSchema(t)
+	for value, valid := range map[string]bool{
+		`always`:             true,
+		`Always`:             true,
+		`" UNLESS-STOPPED "`: true,
+		`"no"`:               true,
+		`""`:                 true,
+		`sometimes`:          false,
+		`on-failure`:         false,
+	} {
+		t.Run(value, func(t *testing.T) {
+			t.Parallel()
+			doc := mustParseYAMLDocument(t, "restart_policy: "+value+"\nrestart_wait_sec: 5\nsteps:\n  - run: echo hi\n")
+			err := resolved.Validate(doc)
+			if valid {
+				require.NoError(t, err)
+				return
+			}
+			require.Error(t, err)
+			require.Contains(t, err.Error(), "restart_policy")
+		})
+	}
 }
 
 func TestDAGSchemaResources(t *testing.T) {
@@ -2430,6 +2761,22 @@ steps:
 `,
 			wantErr: "steps",
 		},
+		{
+			name: "AcceptCustomAndInterpolatedProviders",
+			spec: `
+harnesses:
+  team-agent:
+    binary: team-agent
+
+steps:
+  - action: harness.run
+    with:
+      prompt: Write tests
+      provider: ${HARNESS_PROVIDER}
+      fallback:
+        - provider: team-agent
+`,
+		},
 	}
 
 	for _, tt := range tests {
@@ -2446,6 +2793,25 @@ steps:
 			require.Contains(t, err.Error(), tt.wantErr)
 		})
 	}
+}
+
+// The editors suggest the built-in providers from the schema, so its list
+// must name the providers that the runtime knows.
+func TestDAGSchemaHarnessProvidersMatchRuntime(t *testing.T) {
+	t.Parallel()
+
+	var doc struct {
+		Definitions struct {
+			HarnessProvider struct {
+				AnyOf []struct {
+					Enum []string `json:"enum"`
+				} `json:"anyOf"`
+			} `json:"harnessProvider"`
+		} `json:"definitions"`
+	}
+	require.NoError(t, json.Unmarshal(DAGSchemaJSON, &doc))
+	require.NotEmpty(t, doc.Definitions.HarnessProvider.AnyOf)
+	require.Equal(t, ir.BuiltinCLIHarnessProviderNames(), doc.Definitions.HarnessProvider.AnyOf[0].Enum)
 }
 
 func TestDAGSchemaRepoCopyMatchesEmbeddedSchema(t *testing.T) {
@@ -2746,6 +3112,423 @@ steps:
 				return
 			}
 			require.Error(t, err)
+		})
+	}
+}
+
+func TestDAGSchemaLLMProviderOrder(t *testing.T) {
+	t.Parallel()
+
+	resolved := mustResolveDAGSchema(t)
+	for name, tc := range map[string]struct {
+		llm   string
+		valid bool
+	}{
+		"shared list": {llm: `
+  provider: openrouter
+  model: openai/gpt-6.1-terra
+  provider_order: [azure/eu, openai]`, valid: true},
+		"shared scalar": {llm: `
+  provider: openrouter
+  model: openai/gpt-6.1-terra
+  provider_order: azure/eu`},
+		"entry list": {llm: `
+  model:
+    - provider: openrouter
+      name: openai/gpt-6.1-terra
+      provider_order: [azure/eu, openai]`, valid: true},
+		"entry scalar": {llm: `
+  model:
+    - provider: openrouter
+      name: openai/gpt-6.1-terra
+      provider_order: azure/eu`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			doc := mustParseYAMLDocument(t, "llm:"+tc.llm+`
+steps:
+  - action: chat.completion
+    with:
+      prompt: Hello.
+`)
+			err := resolved.Validate(doc)
+			if tc.valid {
+				require.NoError(t, err)
+				return
+			}
+			require.Error(t, err)
+		})
+	}
+}
+
+func TestDAGSchemaLocalRegistry(t *testing.T) {
+	resolved := mustResolveDAGSchema(t)
+	for _, tc := range []struct {
+		name     string
+		registry map[string]any
+		valid    bool
+	}{
+		{"POSIX", map[string]any{"type": "local", "path": "/etc/registry.yaml"}, true},
+		{"Windows", map[string]any{"type": "local", "path": `C:\dagu\registry.yaml`}, true},
+		{"UNC", map[string]any{"type": "local", "path": `\\server\share\registry.yaml`}, true},
+		{"Missing", map[string]any{"type": "local"}, false},
+		{"Empty", map[string]any{"type": "local", "path": ""}, false},
+		{"Relative", map[string]any{"type": "local", "path": "registry.yaml"}, false},
+		{"DriveRelative", map[string]any{"type": "local", "path": `C:registry.yaml`}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := resolved.Validate(map[string]any{"tools": map[string]any{"registry": tc.registry, "packages": []any{"example/tool@v1.0.0"}}, "steps": []any{map[string]any{"run": "tool"}}})
+			if tc.valid {
+				require.NoError(t, err)
+			} else {
+				require.Error(t, err)
+			}
+		})
+	}
+}
+
+// The schema must accept every field the DAG parser accepts and reject fields
+// the parser rejects, so editors and MCP previews agree with `dagu validate`.
+// Each sample runs through both the schema and the parser.
+func TestDAGSchemaAgreesWithParser(t *testing.T) {
+	t.Parallel()
+
+	const digest = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	resolved := mustResolveDAGSchema(t)
+	tests := []struct {
+		name   string
+		source string
+		valid  bool
+	}{
+		{"wait mail", `
+mail_on: {wait: true}
+wait_mail: {from: dagu@example.com, to: ops@example.com}
+steps: [{run: "true"}]
+`, true},
+		{"SMTP OAuth", `
+smtp:
+  username: alerts@example.com
+  oauth: {provider: microsoft, tenant_id: t, client_id: c, client_secret: s}
+steps: [{run: "true"}]
+`, true},
+		{"tool digest", `
+tools:
+  packages:
+    - {package: jqlang/jq, version: jq-1.7.1, digest: ` + digest + `}
+steps: [{run: "true"}]
+`, true},
+		{"tool shorthand digest", `
+tools: [jqlang/jq@jq-1.7.1#` + digest + `]
+steps: [{run: "true"}]
+`, true},
+		{"DAG LLM tools", `
+llm: {provider: openai, model: gpt-4o, tools: [calculator], max_tool_iterations: 5}
+steps: [{run: "true"}]
+`, true},
+		{"DAG-level Redis TLS", `
+redis: {host: localhost, tls: true}
+steps: [{action: redis.ping}]
+`, true},
+		{"DAG-level Redis TLS file", `
+redis: {host: localhost, tls: true, tls_ca: /etc/ssl/ca.pem}
+steps: [{action: redis.ping}]
+`, false},
+		{"step worker_selector labels", `
+steps:
+  - action: dag.run
+    with: {dag: child}
+    worker_selector: {gpu: "true"}
+`, true},
+		{"step worker_selector local", `
+steps:
+  - action: dag.run
+    with: {dag: child}
+    worker_selector: local
+`, false},
+		{"SMTP OAuth blank extra credential", `
+smtp:
+  username: alerts@example.com
+  oauth: {provider: microsoft, tenant_id: t, client_id: c, client_secret: s, refresh_token: ""}
+steps: [{run: "true"}]
+`, true},
+		{"SMTP OAuth Google service account", `
+smtp:
+  username: alerts@example.com
+  oauth: {provider: google_service_account, service_account_json: "{}"}
+steps: [{run: "true"}]
+`, true},
+		{"SMTP OAuth Google service account with client ID", `
+smtp:
+  username: alerts@example.com
+  oauth: {provider: google_service_account, service_account_json: "{}", client_id: c}
+steps: [{run: "true"}]
+`, false},
+		{"SMTP OAuth Google refresh token", `
+smtp:
+  username: alerts@example.com
+  oauth: {provider: google_refresh, client_id: c, client_secret: s, refresh_token: r}
+steps: [{run: "true"}]
+`, true},
+		{"SMTP OAuth Google refresh without token", `
+smtp:
+  username: alerts@example.com
+  oauth: {provider: google_refresh, client_id: c, client_secret: s}
+steps: [{run: "true"}]
+`, false},
+		{"one tool round", `
+llm: {provider: openai, model: gpt-4o, max_tool_iterations: 1}
+steps: [{run: "true"}]
+`, true},
+		{"no tool rounds", `
+llm: {provider: openai, model: gpt-4o, max_tool_iterations: 0}
+steps: [{run: "true"}]
+`, false},
+		{"openai-codex provider", `
+llm: {provider: openai-codex, model: gpt-5}
+steps: [{run: "true"}]
+`, false},
+		{"chat provider", `
+steps:
+  - action: chat.completion
+    with: {provider: openai, model: gpt-5, prompt: hi}
+`, true},
+		{"chat max_file_chars", `
+steps:
+  - action: chat.completion
+    with: {provider: openai, model: gpt-5, prompt: hi, files: logs/*.log, max_file_chars: 400000}
+`, true},
+		{"chat max_file_chars zero", `
+steps:
+  - action: chat.completion
+    with: {provider: openai, model: gpt-5, prompt: hi, files: logs/*.log, max_file_chars: 0}
+`, false},
+		{"chat unknown provider", `
+steps:
+  - action: chat.completion
+    with: {provider: bogus, model: gpt-5, prompt: hi}
+`, false},
+		{"chat unknown fallback provider", `
+steps:
+  - action: chat.completion
+    with:
+      prompt: hi
+      model: [{provider: bogus, name: m}]
+`, false},
+		{"chat unbraced provider reference", `
+steps:
+  - id: fetch
+    run: echo openai
+  - action: chat.completion
+    with: {provider: $fetch.stdout, model: gpt-5, prompt: hi}
+`, true},
+		{"chat unbraced fallback provider reference", `
+steps:
+  - id: fetch
+    run: echo openai
+  - action: chat.completion
+    with:
+      prompt: hi
+      model: [{provider: $fetch.stdout, name: m}]
+`, true},
+		// A plain $NAME is not a value reference, so it names an unknown
+		// provider in both the schema and the parser.
+		{"chat plain unbraced provider", `
+steps:
+  - action: chat.completion
+    with: {provider: $PROVIDER, model: gpt-5, prompt: hi}
+`, false},
+		{"SMTP OAuth missing tenant", `
+smtp:
+  username: alerts@example.com
+  oauth: {provider: microsoft, client_id: c, client_secret: s}
+steps: [{run: "true"}]
+`, false},
+		{"SMTP OAuth blank secret", `
+smtp:
+  username: alerts@example.com
+  oauth: {provider: microsoft, tenant_id: t, client_id: c, client_secret: "  "}
+steps: [{run: "true"}]
+`, false},
+		{"SMTP OAuth without username", `
+smtp:
+  oauth: {provider: microsoft, tenant_id: t, client_id: c, client_secret: s}
+steps: [{run: "true"}]
+`, false},
+		{"SMTP OAuth with password", `
+smtp:
+  username: alerts@example.com
+  password: p
+  oauth: {provider: microsoft, tenant_id: t, client_id: c, client_secret: s}
+steps: [{run: "true"}]
+`, false},
+		{"malformed tool digest", `
+tools:
+  packages:
+    - {package: jqlang/jq, version: jq-1.7.1, digest: md5:abc}
+steps: [{run: "true"}]
+`, false},
+		{"malformed shorthand digest", `
+tools: [jqlang/jq@jq-1.7.1#md5:abc]
+steps: [{run: "true"}]
+`, false},
+		{"latest shorthand with digest", `
+tools: [jqlang/jq@latest#` + digest + `]
+steps: [{run: "true"}]
+`, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			schemaErr := resolved.Validate(mustParseYAMLDocument(t, tt.source))
+			_, parserErr := spec.LoadYAML(context.Background(), []byte(tt.source))
+			if tt.valid {
+				require.NoError(t, schemaErr, "schema")
+				require.NoError(t, parserErr, "parser")
+				return
+			}
+			require.Error(t, schemaErr, "schema")
+			require.Error(t, parserErr, "parser")
+		})
+	}
+}
+
+func TestDAGSchemaSSHCredentials(t *testing.T) {
+	t.Parallel()
+
+	resolved := mustResolveDAGSchema(t)
+
+	tests := []struct {
+		name    string
+		spec    string
+		wantErr bool
+	}{
+		{
+			name: "DAGLevelSecretsAndBastion",
+			spec: `
+ssh:
+  user: deploy
+  host: app.example.com
+  timeout: 30s
+  key: {secret: ssh/deploy-key}
+  passphrase: {secret: ssh/deploy-passphrase}
+  bastion:
+    host: jump.example.com
+    user: ops
+    key: {file: /keys/jump}
+    password: {secret: ssh/jump-password}
+steps:
+  - run: hostname
+`,
+		},
+		{
+			name: "SSHRunCredentials",
+			spec: `
+steps:
+  - action: ssh.run
+    with:
+      command: hostname
+      host: app.example.com
+      key: ~/.ssh/id_ed25519
+      passphrase: literal
+      bastion: {host: jump.example.com, password: {secret: ssh/jump}}
+`,
+		},
+		{
+			name: "SFTPCredentials",
+			spec: `
+steps:
+  - action: sftp.download
+    with:
+      host: app.example.com
+      source: /srv/a
+      destination: ./a
+      password: {secret: ssh/password}
+      bastion: {host: jump.example.com, passphrase: {secret: ssh/jump-passphrase}}
+`,
+		},
+		{
+			name: "RejectBadRef",
+			spec: `
+steps:
+  - action: ssh.run
+    with: {command: hostname, host: app, key: {secret: Bad_Ref}}
+`,
+			wantErr: true,
+		},
+		{
+			name: "RejectUnknownField",
+			spec: `
+ssh:
+  user: deploy
+  host: app
+  password: {secrte: ssh/password}
+steps:
+  - run: hostname
+`,
+			wantErr: true,
+		},
+		{
+			name: "RejectSecretAndFile",
+			spec: `
+steps:
+  - action: sftp.upload
+    with: {host: app, source: a, destination: b, key: {secret: ssh/key, file: /k}}
+`,
+			wantErr: true,
+		},
+		{
+			name: "RejectFileForPassword",
+			spec: `
+steps:
+  - action: ssh.run
+    with: {command: hostname, host: app, password: {file: /pw}}
+`,
+			wantErr: true,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			err := resolved.Validate(mustParseYAMLDocument(t, tt.spec))
+			if tt.wantErr {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+		})
+	}
+}
+
+func TestDAGSchemaNodeTargeting(t *testing.T) {
+	t.Parallel()
+
+	resolved := mustResolveDAGSchema(t)
+
+	tests := []struct {
+		name    string
+		spec    string
+		wantErr bool
+	}{
+		{name: "SelectorString", spec: "steps:\n  - run: \"true\"\n    nodes: web,env=prod\n"},
+		{name: "SelectorList", spec: "steps:\n  - run: \"true\"\n    nodes: [web, \"!canary\"]\n"},
+		{name: "Object", spec: "steps:\n  - action: dag.run\n    with: {dag: deploy-one}\n    nodes: {labels: web, max_concurrent: 2, keep_going: true}\n"},
+		{name: "NodeRequired", spec: "node: required\nsteps:\n  - run: \"true\"\n"},
+		{name: "RejectUnknownObjectField", spec: "steps:\n  - run: \"true\"\n    nodes: {labels: web, rank_by: name}\n", wantErr: true},
+		{name: "RejectMissingLabels", spec: "steps:\n  - run: \"true\"\n    nodes: {max_concurrent: 2}\n", wantErr: true},
+		{name: "RejectMaxConcurrentZero", spec: "steps:\n  - run: \"true\"\n    nodes: {labels: web, max_concurrent: 0}\n", wantErr: true},
+		{name: "RejectNodeValue", spec: "node: optional\nsteps:\n  - run: \"true\"\n", wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			err := resolved.Validate(mustParseYAMLDocument(t, tt.spec))
+			if tt.wantErr {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
 		})
 	}
 }

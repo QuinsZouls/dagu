@@ -5,9 +5,16 @@ import { fireEvent, render, screen, within } from '@testing-library/react';
 import * as React from 'react';
 import { MemoryRouter } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { DAGRunActivityQueueBlockedReason, Status } from '@/api/v1/schema';
+import {
+  DAGRunActivityQueueBlockedReason,
+  RestartPolicy,
+  ServiceDAGState,
+  Status,
+  type components,
+} from '@/api/v1/schema';
 import { AppBarContext } from '@/contexts/AppBarContext';
 import { ConfigContext, type Config } from '@/contexts/ConfigContext';
+import { PeekContext } from '@/features/peek/PeekContext';
 import { WorkspaceKind } from '@/lib/workspace';
 import {
   type DAGRunActivityState,
@@ -27,6 +34,18 @@ vi.mock('../../features/activity/hooks/useDAGRunActivity', () => ({
   useDAGRunActivity: vi.fn(),
 }));
 
+const serviceDAGs = vi.hoisted(() => ({
+  current: [] as components['schemas']['ServiceDAG'][],
+  error: null as unknown,
+}));
+
+vi.mock('@/features/service-dags/hooks/useServiceDAGs', () => ({
+  useServiceDAGs: () => ({
+    serviceDAGs: serviceDAGs.current,
+    error: serviceDAGs.error,
+  }),
+}));
+
 vi.mock('../../features/activity/hooks/useGettingStarted', () => ({
   useGettingStarted: vi.fn(),
 }));
@@ -35,10 +54,6 @@ vi.mock('../../features/dags/components/common', async () => ({
   CreateDAGButton: (
     await import('../../features/dags/components/common/CreateDAGButton')
   ).default,
-}));
-
-vi.mock('@/features/dag-runs/components/dag-run-details', () => ({
-  DAGRunDetailsModal: () => null,
 }));
 
 vi.mock('@/features/dag-runs/components/common', () => ({
@@ -114,8 +129,12 @@ function makeConfig(overrides: Partial<Config> = {}): Config {
     updateAvailable: false,
     latestVersion: '',
     upgradeCommand: '',
+    installMethod: 'binary',
     restartRequired: false,
     restartCommand: '',
+    restartStopsRuns: false,
+    restartCanKeepRuns: false,
+    webUpgradeAvailable: false,
     permissions: {
       writeDags: true,
       runDags: true,
@@ -250,6 +269,8 @@ describe('DashboardPage', () => {
 
   afterEach(() => {
     vi.clearAllMocks();
+    serviceDAGs.current = [];
+    serviceDAGs.error = null;
   });
 
   it('shows what needs attention with the failing step', () => {
@@ -265,7 +286,34 @@ describe('DashboardPage', () => {
     expect(items[1]).toHaveTextContent('Waiting for input');
     expect(
       within(items[1]!).getByRole('link', { name: /Review/ })
-    ).toHaveAttribute('href', '/dag-runs/approve/a-1?remoteNode=local');
+    ).toHaveAttribute(
+      'href',
+      '/dags/approve?remoteNode=local&run=a-1&dock=actions'
+    );
+  });
+
+  // The Overview mounts a peek host above the dashboard. Review opens the
+  // full page, where a waiting run can be acted on.
+  it('shows the runs and workflows of the panels in the peek', () => {
+    mockActivity({ activity: busyActivity });
+    const peek = { open: vi.fn(), isOpen: false };
+
+    render(pageTree(), {
+      wrapper: ({ children }) => (
+        <PeekContext.Provider value={peek}>{children}</PeekContext.Provider>
+      ),
+    });
+
+    const attention = screen.getByRole('region', { name: /Needs attention/ });
+    fireEvent.click(within(attention).getByRole('link', { name: 'billing' }));
+    expect(peek.open).toHaveBeenCalledWith({
+      dag: 'billing',
+      run: 'billing-9',
+    });
+    fireEvent.click(within(attention).getByRole('link', { name: /Review/ }));
+    expect(peek.open).not.toHaveBeenCalledWith({ dag: 'approve', run: 'a-1' });
+    fireEvent.click(screen.getByRole('link', { name: 'nightly' }));
+    expect(peek.open).toHaveBeenCalledWith({ dag: 'nightly' });
   });
 
   it('counts the runs and links each status to the window’s runs', () => {
@@ -582,6 +630,61 @@ describe('DashboardPage', () => {
     ).not.toBeInTheDocument();
   });
 
+  // The lists leave out the runs of service DAGs, so a crashing one must not
+  // leave the page saying that all is clear.
+  it('lists a service DAG that keeps failing', () => {
+    serviceDAGs.current = [
+      {
+        fileName: 'worker',
+        name: 'worker',
+        restartPolicy: RestartPolicy.always,
+        restartWaitSec: 5,
+        queue: 'worker',
+        state: ServiceDAGState.failing,
+        suspended: false,
+        consecutiveFailures: 3,
+        latestRun: {
+          dagRunId: 'w-3',
+          status: Status.Failed,
+          error: 'serve: exit status 3',
+        },
+      },
+    ];
+    mockActivity({ activity: makeActivity({ runs: reportRuns }) });
+
+    renderPage();
+
+    expect(screen.queryByText(/All clear/)).toBeNull();
+    const attention = screen.getByRole('region', { name: /Needs attention/ });
+    const item = within(attention).getByRole('listitem');
+    expect(item).toHaveTextContent('worker');
+    expect(item).toHaveTextContent('3 failures in a row: serve: exit status 3');
+  });
+
+  // The panel leaves out the runs of service DAGs, so it must not say that
+  // nothing runs while one does.
+  it('says when only service DAGs are running', () => {
+    serviceDAGs.current = [
+      {
+        fileName: 'worker',
+        name: 'worker',
+        restartPolicy: RestartPolicy.always,
+        restartWaitSec: 5,
+        queue: 'worker',
+        state: ServiceDAGState.running,
+        suspended: false,
+        consecutiveFailures: 0,
+        latestRun: { dagRunId: 'w-1', status: Status.Running },
+      },
+    ];
+    mockActivity({ activity: makeActivity({ runs: reportRuns }) });
+
+    renderPage();
+
+    expect(screen.queryByText('Nothing is running.')).toBeNull();
+    expect(screen.getByText('Only service DAGs are running.')).toBeVisible();
+  });
+
   it('says all is clear when nothing needs attention', () => {
     mockActivity({ activity: makeActivity({ runs: reportRuns }) });
 
@@ -687,6 +790,21 @@ describe('DashboardPage', () => {
     expect(screen.getByText(/Start a workflow from the/)).toBeVisible();
     expect(
       screen.queryByText('Create your first workflow')
+    ).not.toBeInTheDocument();
+  });
+
+  // The page leaves out the runs of service DAGs, so it must not say that
+  // nothing ran while the service DAGs cannot be read.
+  it('keeps the page when the service DAGs cannot be read', () => {
+    serviceDAGs.error = { code: 'internal_error', message: 'store is down' };
+    mockDAGList(['etl', 'backup']);
+    mockActivity({ activity: makeActivity() });
+
+    renderPage();
+
+    expect(screen.getByRole('alert')).toHaveTextContent('store is down');
+    expect(
+      screen.queryByText(/Start a workflow from the/)
     ).not.toBeInTheDocument();
   });
 

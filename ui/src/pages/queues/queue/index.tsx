@@ -10,7 +10,7 @@ import {
 } from 'lucide-react';
 import React from 'react';
 import { Link, useParams } from 'react-router-dom';
-import { components } from '@/api/v1/schema';
+import { components, QueueType, RunBackfillFilter } from '@/api/v1/schema';
 import { Button } from '@/components/ui/button';
 import {
   Dialog,
@@ -22,9 +22,25 @@ import {
 } from '@/components/ui/dialog';
 import { RefreshButton } from '@/components/ui/refresh-button';
 import { AppBarContext } from '@/contexts/AppBarContext';
-import { DAGRunDetailsModal } from '@/features/dag-runs/components/dag-run-details';
+import { useConfig } from '@/contexts/ConfigContext';
+import { PeekHost } from '@/features/peek/PeekHost';
+import {
+  usePeekOrOpen,
+  usePeekSequence,
+  useRevealShownRow,
+} from '@/features/peek/usePeekOrOpen';
+import {
+  ServiceDAGStateBadge,
+  ServiceDAGStatusText,
+} from '@/features/service-dags/components/ServiceDAGState';
+import {
+  idleServiceDAGQueue,
+  ownsQueue,
+} from '@/features/queues/lib/serviceDAGQueue';
+import { useServiceDAGs } from '@/features/service-dags/hooks/useServiceDAGs';
 import { formatQueuedCount } from '@/features/queues/components/QueueCard';
 import QueueRunsTable from '@/features/queues/components/QueueRunsTable';
+import { BackfillRunsFilter } from '@/features/backfills/components/BackfillRunsFilter';
 import {
   QueueBatchResult,
   useQueueBatchDequeue,
@@ -92,22 +108,21 @@ function queueRefreshToken(
 
 function QueueDetailsPage() {
   const { ts } = useI18n();
+  const canDequeue = useConfig().permissions.runDags;
   const { name } = useParams();
   const queueName = React.useMemo(() => decodeQueueName(name), [name]);
   const appBarContext = React.useContext(AppBarContext);
   const remoteNode = appBarContext.selectedRemoteNode || 'local';
-  const [modalDAGRun, setModalDAGRun] = React.useState<{
-    name: string;
-    dagRunId: string;
-  } | null>(null);
+  const peekOrOpen = usePeekOrOpen(remoteNode);
   const sentinelRef = React.useRef<HTMLDivElement>(null);
+  const { serviceDAGs } = useServiceDAGs();
 
   React.useEffect(() => {
     appBarContext.setTitle(queueName ? `Queue ${queueName}` : 'Queue');
   }, [appBarContext, queueName]);
 
   const {
-    data: queue,
+    data: fetchedQueue,
     error,
     isLoading,
     isValidating,
@@ -133,9 +148,28 @@ function QueueDetailsPage() {
     }
   );
 
+  // A global queue that has the name of a service DAG does not belong to it.
+  // The server lists a DAG queue only while a run is alive or waiting, so for a
+  // service DAG that is between two runs the queue is missing, and the page
+  // shows it as idle.
+  const owner = serviceDAGs.find(
+    (candidate) => ownsQueue(candidate) && candidate.name === queueName
+  );
+  const dag = fetchedQueue
+    ? fetchedQueue.type === QueueType.dag_based
+      ? owner
+      : undefined
+    : error && isNotFoundQueryError(error)
+      ? owner
+      : undefined;
+  const queue =
+    fetchedQueue ?? (dag ? idleServiceDAGQueue(dag.name) : undefined);
   const refreshToken = React.useMemo(() => queueRefreshToken(queue), [queue]);
   const mayHaveQueuedItems =
     (queue?.queuedCount ?? 0) > 0 || queue?.queuedCountCapped === true;
+  const [backfillFilter, setBackfillFilter] = React.useState(
+    RunBackfillFilter.all
+  );
   const {
     items: queuedItems,
     error: queuedItemsError,
@@ -148,6 +182,7 @@ function QueueDetailsPage() {
     enabled: mayHaveQueuedItems,
     queueName,
     refreshToken,
+    backfill: backfillFilter,
   });
 
   const handleLoadMore = React.useCallback(() => {
@@ -186,15 +221,35 @@ function QueueDetailsPage() {
     selectedRuns,
   });
 
+  React.useEffect(() => {
+    if (!canDequeue) {
+      clearSelection();
+      if (phase !== null) {
+        closeDialog();
+      }
+    }
+  }, [canDequeue, clearSelection, closeDialog, phase]);
+
   const handleRefresh = React.useCallback(async () => {
     await Promise.all([mutate(), reload()]);
   }, [mutate, reload]);
 
+  // A run opens over the queue; the overlay steps through the queued runs.
   const handleDAGRunClick = React.useCallback(
-    (dagRun: components['schemas']['DAGRunSummary']) => {
-      setModalDAGRun({ name: dagRun.name, dagRunId: dagRun.dagRunId });
+    (
+      dagRun: components['schemas']['DAGRunSummary'],
+      event?: { ctrlKey?: boolean; metaKey?: boolean }
+    ) => {
+      peekOrOpen({ dag: dagRun.name, run: dagRun.dagRunId }, event);
     },
-    []
+    [peekOrOpen]
+  );
+  useRevealShownRow();
+  usePeekSequence(
+    [...(queue?.running ?? []), ...queuedItems].map((dagRun) => ({
+      dag: dagRun.name,
+      run: dagRun.dagRunId,
+    }))
   );
 
   const headerCheckboxState =
@@ -207,9 +262,9 @@ function QueueDetailsPage() {
           : false;
 
   const selectionSummary =
-    selectedCount === 0
-      ? `${queuedItems.length} loaded`
-      : `${selectedCount} selected of ${queuedItems.length} loaded`;
+    canDequeue && selectedCount > 0
+      ? `${selectedCount} selected of ${queuedItems.length} loaded`
+      : `${queuedItems.length} loaded`;
 
   const totalBatchCount = activeBatch?.snapshot.length ?? 0;
   const isDialogLocked = phase === 'running' || progress.isRefreshing;
@@ -291,6 +346,15 @@ function QueueDetailsPage() {
               <span className="text-lg font-medium">
                 {queue?.name || queueName}
               </span>
+              {dag && (
+                <Link
+                  to={`/dags/${encodeURIComponent(dag.fileName)}`}
+                  className="flex items-center gap-2 rounded-md px-1.5 py-0.5 text-sm text-muted-foreground transition-colors hover:bg-accent/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                >
+                  <ServiceDAGStateBadge state={dag.state} />
+                  <ServiceDAGStatusText dag={dag} />
+                </Link>
+              )}
             </div>
           </div>
 
@@ -321,7 +385,8 @@ function QueueDetailsPage() {
               <I18nText text={'queued'} />
             </span>
           </div>
-          {queue?.maxConcurrency && (
+          {/* A service DAG has one run at a time, so capacity says nothing. */}
+          {queue?.maxConcurrency && !dag && (
             <div className="flex items-baseline gap-1">
               <span className="text-lg font-light tabular-nums text-foreground">
                 {queue.runningCount || 0}/{queue.maxConcurrency}
@@ -331,7 +396,7 @@ function QueueDetailsPage() {
               </span>
             </div>
           )}
-          {utilization !== null && (
+          {utilization !== null && !dag && (
             <div className="flex items-baseline gap-1">
               <span className="text-lg font-light tabular-nums text-foreground">
                 {utilization}%
@@ -385,35 +450,45 @@ function QueueDetailsPage() {
                   <span className="text-xs text-muted-foreground">
                     {selectionSummary}
                   </span>
+                  <BackfillRunsFilter
+                    value={backfillFilter}
+                    onChange={(value) => {
+                      clearSelection();
+                      setBackfillFilter(value);
+                    }}
+                    className="h-7 w-[170px] text-xs"
+                  />
                 </div>
-                <div className="flex flex-wrap items-center gap-2">
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    onClick={selectAllLoaded}
-                    disabled={queuedItems.length === 0 || isRunning}
-                  >
-                    <I18nText text={'Select all loaded'} />
-                  </Button>
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    onClick={clearSelection}
-                    disabled={selectedCount === 0 || isRunning}
-                  >
-                    <I18nText text={'Clear selection'} />
-                  </Button>
-                  <Button
-                    size="sm"
-                    onClick={openBatchDialog}
-                    disabled={selectedCount === 0 || isRunning}
-                  >
-                    <Trash2 className="h-3.5 w-3.5" />
-                    <span className="ml-1">
-                      <I18nText text={'Dequeue selected'} />
-                    </span>
-                  </Button>
-                </div>
+                {canDequeue && (
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      onClick={selectAllLoaded}
+                      disabled={queuedItems.length === 0 || isRunning}
+                    >
+                      <I18nText text={'Select all loaded'} />
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      onClick={clearSelection}
+                      disabled={selectedCount === 0 || isRunning}
+                    >
+                      <I18nText text={'Clear selection'} />
+                    </Button>
+                    <Button
+                      size="sm"
+                      onClick={openBatchDialog}
+                      disabled={selectedCount === 0 || isRunning}
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                      <span className="ml-1">
+                        <I18nText text={'Dequeue selected'} />
+                      </span>
+                    </Button>
+                  </div>
+                )}
               </div>
             </div>
 
@@ -427,7 +502,7 @@ function QueueDetailsPage() {
                   <QueueRunsTable
                     items={queuedItems}
                     onDAGRunClick={handleDAGRunClick}
-                    selectable
+                    selectable={canDequeue}
                     disableSelection={isRunning}
                     headerCheckboxState={headerCheckboxState}
                     isSelected={isSelected}
@@ -517,7 +592,7 @@ function QueueDetailsPage() {
       </div>
 
       <Dialog
-        open={phase !== null}
+        open={canDequeue && phase !== null}
         onOpenChange={(open) => {
           if (!open) {
             closeDialog();
@@ -709,7 +784,7 @@ function QueueDetailsPage() {
           )}
 
           <DialogFooter>
-            {phase === 'confirm' && activeBatch && (
+            {canDequeue && phase === 'confirm' && activeBatch && (
               <>
                 <Button variant="outline" onClick={closeDialog}>
                   <I18nText text={'Cancel'} />
@@ -742,17 +817,16 @@ function QueueDetailsPage() {
           </DialogFooter>
         </DialogContent>
       </Dialog>
-
-      {modalDAGRun && (
-        <DAGRunDetailsModal
-          name={modalDAGRun.name}
-          dagRunId={modalDAGRun.dagRunId}
-          isOpen={Boolean(modalDAGRun)}
-          onClose={() => setModalDAGRun(null)}
-        />
-      )}
     </>
   );
 }
 
-export default QueueDetailsPage;
+function QueueDetails() {
+  return (
+    <PeekHost>
+      <QueueDetailsPage />
+    </PeekHost>
+  );
+}
+
+export default QueueDetails;

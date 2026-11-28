@@ -30,3 +30,25 @@ const ArtifactTextPreviewMaxBytesForTest = artifactTextPreviewMaxBytes
 func NextRunProjectionForTest(ctx context.Context, a *API) func(*ir.DAG, time.Time) time.Time {
 	return a.nextRunProjection(ctx)
 }
+
+// WithServiceDAGsClockForTest sets the clock that decides when the service
+// DAG list reads the DAG directory again.
+func WithServiceDAGsClockForTest(now func() time.Time) APIOption {
+	return func(a *API) {
+		a.serviceDAGReads.now = now
+	}
+}
+
+// WithRunSortDAGLimitForTest sets how many matching DAGs the status and
+// lastRun sorts read before they fall back to the name sort.
+func WithRunSortDAGLimitForTest(limit int) APIOption {
+	return func(a *API) {
+		a.runSortDAGLimit = limit
+	}
+}
+
+// WithLocalhostOrigin returns ctx as the API's middleware leaves it for a
+// request that reached the server directly at origin.
+func WithLocalhostOrigin(ctx context.Context, origin string) context.Context {
+	return context.WithValue(ctx, localhostOriginKey{}, origin)
+}

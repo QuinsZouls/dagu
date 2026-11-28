@@ -94,7 +94,7 @@
                   "type": "string",
                   "description": "Single cron expression for starting the DAG"
                 },
-                { "$ref": "#/definitions/scheduleCronEntry" },
+                { "$ref": "#/definitions/scheduleStartCronEntry" },
                 { "$ref": "#/definitions/scheduleAtEntry" },
                 {
                   "type": "array",
@@ -143,6 +143,71 @@
         }
       ],
       "description": "Schedule configuration for the DAG. Start schedules support cron expressions and descriptors (e.g. '@daily', '@weekly', '@every 1h30m'), profile-scoped cron object entries, and one-off RFC 3339 timestamps with explicit offsets. Stop and restart remain cron-only but may still use profile-scoped cron objects."
+    },
+    "calendar": {
+      "$ref": "#/definitions/calendarName",
+      "description": "Business calendar for the start schedules that name none: 'weekdays' or a calendar file in paths.calendars_dir. Entries opt out with calendar: none."
+    },
+    "dates": {
+      "type": "object",
+      "description": "Dates derived from the run's schedule slot, read as ${dates.NAME}. An entry written as a string or a list is its shift, such as -1d or [-1d, month_start].",
+      "propertyNames": {
+        "pattern": "^[A-Za-z][A-Za-z0-9_]*$",
+        "not": {
+          "enum": ["scheduled_at", "interval_start", "interval_end", "next_scheduled_at"]
+        }
+      },
+      "additionalProperties": {
+        "oneOf": [
+          {
+            "$ref": "#/definitions/dateShiftOperation"
+          },
+          {
+            "type": "array",
+            "items": {
+              "$ref": "#/definitions/dateShiftOperation"
+            },
+            "description": "Shift operations applied left to right."
+          },
+          {
+            "type": "object",
+            "properties": {
+              "from": {
+                "type": "string",
+                "description": "The instant the date starts from: scheduled_at (default), interval_start, interval_end, next_scheduled_at, or the name of another entry."
+              },
+              "each": {
+                "type": "string",
+                "pattern": "^[0-9]+(min|h|d|w|mo|y|bd)$",
+                "description": "A step through the run's window, such as 1d or 1bd. The entry becomes a list from interval_start up to, but not including, interval_end."
+              },
+              "shift": {
+                "oneOf": [
+                  {
+                    "$ref": "#/definitions/dateShiftOperation"
+                  },
+                  {
+                    "type": "array",
+                    "items": {
+                      "$ref": "#/definitions/dateShiftOperation"
+                    }
+                  }
+                ],
+                "description": "One operation, or a list applied left to right."
+              },
+              "format": {
+                "type": "string",
+                "description": "date (default), date_compact, datetime, rfc3339, unix, or a strftime pattern such as %Y/%m/%d."
+              },
+              "timezone": {
+                "type": "string",
+                "description": "The zone used for shifting and formatting. Defaults to the zone of the entry it builds on, else context.run.timezone, else the server tz."
+              }
+            },
+            "additionalProperties": false
+          }
+        ]
+      }
     },
     "skip_if_successful": {
       "type": "boolean",
@@ -325,7 +390,7 @@
           "description": "Shorthand list of aqua packages, for example tools: ['jqlang/jq@jq-1.7.1']."
         }
       ],
-      "description": "DAG-level CLI tool dependencies installed on the worker before any step runs. Can be an object for advanced options or shorthand package refs like jqlang/jq@jq-1.7.1. Provider defaults to aqua, and registry defaults to Dagu's pinned standard registry commit."
+      "description": "DAG-level CLI tool dependencies installed on the worker before any step runs. Can be an object for advanced options or shorthand package refs like jqlang/jq@jq-1.7.1. Provider defaults to aqua, and registry defaults to the latest release of the standard aqua registry."
     },
     "defaults": {
       "type": "object",
@@ -375,6 +440,11 @@
             },
             "interval_sec": { "type": "integer" },
             "limit": { "type": "integer", "minimum": 1 },
+            "on_limit": {
+              "type": "string",
+              "enum": ["fail", "succeed"],
+              "description": "Outcome of an exhausted until loop: fail marks the step failed, succeed (the default) keeps its last result"
+            },
             "backoff": {
               "oneOf": [
                 { "type": "boolean" },
@@ -433,6 +503,12 @@
             }
           ],
           "description": "Default preconditions for all steps (additive with step-level preconditions)"
+        },
+        "max_concurrent": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1000,
+          "description": "Default max_concurrent for parallel and foreach steps that omit it (built-in default: 10, maximum: 1000). Does not add parallel or foreach to a step."
         }
       },
       "description": "Default values for step configuration fields. Steps inherit these defaults and can override them individually. Most fields use full replacement when overridden; env and preconditions are additive."
@@ -529,6 +605,18 @@
         "password": {
           "type": "string",
           "description": "SMTP authentication password"
+        },
+        "oauth": {
+          "$ref": "#/definitions/smtpOAuth"
+        }
+      },
+      "dependencies": {
+        "oauth": {
+          "required": ["username"],
+          "properties": {
+            "username": { "pattern": "\\S" },
+            "password": { "not": { "pattern": "\\S" } }
+          }
         }
       },
       "description": "SMTP server configuration for sending email notifications."
@@ -550,9 +638,13 @@
         "success": {
           "type": "boolean",
           "description": "Send email notification when DAG succeeds"
+        },
+        "wait": {
+          "type": "boolean",
+          "description": "Send email notification when the DAG run starts waiting, such as for an approval or a human task. Uses wait_mail."
         }
       },
-      "description": "Configuration for sending email notifications on DAG success or failure."
+      "description": "Configuration for sending email notifications on DAG success, failure, or wait."
     },
     "error_mail": {
       "$ref": "#/definitions/mailConfig",
@@ -561,6 +653,10 @@
     "info_mail": {
       "$ref": "#/definitions/mailConfig",
       "description": "Email configuration for informational notifications."
+    },
+    "wait_mail": {
+      "$ref": "#/definitions/mailConfig",
+      "description": "Email configuration for notifications sent when the DAG run starts waiting. Sent when mail_on.wait is true."
     },
     "timeout_sec": {
       "examples": [3600],
@@ -573,7 +669,16 @@
     },
     "restart_wait_sec": {
       "type": "integer",
-      "description": "Number of seconds to wait before restarting a failed or stopped DAG. Typically used with a process supervisor."
+      "description": "Number of seconds to wait before restarting a failed or stopped DAG. Typically used with a process supervisor. With restart_policy, it is the wait between the end of a run and the start of the next one, and must be at least 1; each run in a row that fails within 10 seconds of its start doubles it, up to 5 minutes."
+    },
+    "restart_policy": {
+      "type": "string",
+      "anyOf": [
+        { "enum": ["no", "always", "unless-stopped"] },
+        { "pattern": "^\\s*([Nn][Oo]|[Aa][Ll][Ww][Aa][Yy][Ss]|[Uu][Nn][Ll][Ee][Ss][Ss]-[Ss][Tt][Oo][Pp][Pp][Ee][Dd])?\\s*$" }
+      ],
+      "default": "no",
+      "description": "Keeps a run of the DAG alive, like a service. \"always\": the scheduler starts a new run restart_wait_sec after the previous one ends, whatever its status. \"unless-stopped\": same, except that no run follows a run that an operator stopped. A suspended DAG gets no new run, and no DAG does while queues are disabled. While a run is active, a manual run of the DAG is refused. Requires restart_wait_sec; cannot be combined with schedule or a DAG-level retry_policy. Cannot be set in the base configuration."
     },
     "hist_retention_days": {
       "type": "integer",
@@ -583,6 +688,12 @@
       "type": "integer",
       "minimum": 1,
       "description": "Number of DAG runs to retain in execution history. Mutually exclusive with hist_retention_days."
+    },
+    "slot_retention_days": {
+      "type": "integer",
+      "minimum": 1,
+      "default": 730,
+      "description": "Number of days to keep the record of each schedule slot: which runs it had and, after history retention removes a run, its final status. Backfill reads this record to find the slots that still need a run."
     },
     "max_active_runs": {
       "examples": [1],
@@ -607,6 +718,20 @@
       "type": "integer",
       "default": 1048576,
       "description": "Maximum size in bytes for the output of each step. If a step's output exceeds this limit, it will fail with an error. Defaults to 1MB (1048576 bytes). This limit also applies to pattern matching in preconditions and continue_on conditions."
+    },
+    "outputs": {
+      "type": "object",
+      "description": "Named results of the DAG, each mapped to one declared step output (Spec 106). A value is exactly one step output reference, either ${<step id>.outputs.<name>} or ${steps.<step id>.outputs.<name>}. The step must be a top-level step that declares the output. The results are read from a succeeded or partially succeeded run.",
+      "propertyNames": {
+        "pattern": "^[A-Za-z][A-Za-z0-9_]*$"
+      },
+      "additionalProperties": {
+        "type": "string",
+        "pattern": "^\\$\\{\\s*(steps\\.)?[A-Za-z][A-Za-z0-9_]*\\.outputs\\.[A-Za-z][A-Za-z0-9_]*\\s*\\}$"
+      },
+      "examples": [
+        { "summary": "${diagnose.outputs.summary}" }
+      ]
     },
     "preconditions": {
       "examples": ["test -f /tmp/input.csv"],
@@ -657,7 +782,7 @@
           "$ref": "#/definitions/dagParamExternalSchema"
         }
       ],
-      "description": "Default parameters that can be overridden when triggering the DAG. Supports five formats: 1) String format: space-separated positional parameters (e.g., 'arg1 arg2') accessible as $1, $2. 2) Array/Object format: named parameters as key-value pairs accessible as ${KEY}. 3) Inline rich definitions in array form, where each definition is an object with a required 'name' field plus optional fields such as type, default, enum, minimum, maximum, min_length, max_length, pattern, description, and required. 4) Top-level inline JSON Schema format using `type: object` plus `properties`. 5) Schema validation format: object with 'schema' (JSON Schema path/URL, inline object, or boolean schema) and optional 'values' (parameter values) for runtime validation and defaults."
+      "description": "Default parameters that can be overridden when triggering the DAG. Supports five formats: 1) String format: space-separated positional parameters (e.g., 'arg1 arg2') accessible as $1, $2. 2) Array/Object format: named parameters as key-value pairs accessible as ${KEY}. 3) Inline rich definitions in array form, where each definition is an object with a required 'name' field plus optional fields such as type, default, enum, minimum, maximum, min_length, max_length, pattern, title, description, and required. 4) Top-level inline JSON Schema format using `type: object` plus `properties`. 5) Schema validation format: object with 'schema' (JSON Schema path/URL, inline object, or boolean schema) and optional 'values' (parameter values) for runtime validation and defaults."
     },
     "container": {
       "$ref": "#/definitions/container",
@@ -784,6 +909,32 @@
       },
       "description": "DAG-level webhook trigger behavior. Use this to forward selected request headers into webhook-triggered runs."
     },
+    "watch": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["path"],
+      "properties": {
+        "path": {
+          "type": "string",
+          "minLength": 1,
+          "description": "The folder watched; a leading ~ is the home directory. Each file that arrives in it starts one run, with the file's path as WATCH_FILE and its name as WATCH_NAME. A file counts as arrived once its size and modification time hold still between two readings, so a file still being copied waits. Files the folder holds when the watch starts are left alone. A file runs again only when it is replaced."
+        },
+        "pattern": {
+          "type": "string",
+          "description": "A glob the file's name must match, such as *.pdf. Files whose names start with . or ~$ and files still being written (.tmp, .part, .crdownload) never match."
+        },
+        "interval": {
+          "type": "string",
+          "description": "How often the folder is read, such as 30s. Defaults to 10s; at least 1s."
+        }
+      },
+      "description": "Start a run for each file that arrives in a folder."
+    },
+    "node": {
+      "type": "string",
+      "enum": ["required"],
+      "description": "Set to required to make the DAG run only bound to one inventory node: as the child of a dag.run step with nodes, or started with exactly one node. The node gives the SSH connection, so the DAG sets no ssh, container, or worker_selector, and no step of it has nodes."
+    },
     "worker_selector": {
       "oneOf": [
         {
@@ -834,7 +985,8 @@
           "$ref": "#/definitions/redisConnectionConfig"
         }
       ],
-      "description": "Default Redis configuration for all Redis actions in the DAG. Steps with action: redis.<operation> inherit this configuration if they don't specify their own connection settings."
+      "propertyNames": { "not": { "enum": ["tls_ca", "tls_cert", "tls_key"] } },
+      "description": "Default Redis configuration for all Redis actions in the DAG. Steps with action: redis.<operation> inherit this configuration if they don't specify their own connection settings. TLS client files (tls_ca, tls_cert, tls_key) are set on the step's with block."
     },
     "kubernetes": {
       "$ref": "#/definitions/kubernetesDefaultsConfig",
@@ -847,7 +999,7 @@
         {
           "type": "string"
         },
-        { "$ref": "#/definitions/scheduleCronEntry" },
+        { "$ref": "#/definitions/scheduleStartCronEntry" },
         { "$ref": "#/definitions/scheduleAtEntry" }
       ]
     },
@@ -882,6 +1034,60 @@
       "additionalProperties": false,
       "description": "Cron schedule entry, optionally scoped to a runtime profile."
     },
+    "scheduleStartCronEntry": {
+      "type": "object",
+      "required": ["expression"],
+      "properties": {
+        "kind": {
+          "type": "string",
+          "enum": ["cron"]
+        },
+        "expression": {
+          "type": "string",
+          "description": "Cron expression or descriptor (e.g. '@daily', '@every 30m') for a recurring schedule entry"
+        },
+        "params": {
+          "type": "object",
+          "description": "Literal named parameter overrides for this scheduled run."
+        },
+        "profile": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-z0-9][a-z0-9._-]*$",
+          "description": "Runtime profile name that activates this schedule entry"
+        },
+        "calendar": {
+          "$ref": "#/definitions/calendarName",
+          "description": "Business calendar whose business days this entry fires on: 'weekdays', a calendar file in paths.calendars_dir, or 'none' to ignore the DAG's calendar."
+        },
+        "business_days": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "type": "integer",
+            "minimum": -23,
+            "maximum": 23,
+            "not": { "const": 0 }
+          },
+          "examples": [[1], [-1], [3, -1]],
+          "description": "Keep only the fires on these business days of each month: 1 is the first, -1 the last. Needs a calendar and * in the day-of-month and day-of-week fields."
+        }
+      },
+      "additionalProperties": false,
+      "description": "Cron start schedule entry, optionally scoped to a runtime profile and to the business days of a calendar."
+    },
+    "dateShiftOperation": {
+      "type": "string",
+      "pattern": "^([+-][0-9]+(min|h|d|w|mo|y|bd)|hour_start|day_start|week_start|month_start|year_start|bd_or_next|bd_or_prev)$",
+      "description": "+N or -N with min, h, d, w, mo, y, or bd; the start of an hour, day, week (Monday), month, or year; or bd_or_next and bd_or_prev, which move a date that is not a business day to the next or previous one."
+    },
+    "calendarName": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]+$",
+      "examples": ["weekdays", "none"]
+    },
     "scheduleAtEntry": {
       "type": "object",
       "required": ["at"],
@@ -894,6 +1100,10 @@
           "type": "string",
           "format": "date-time",
           "description": "RFC 3339 timestamp with explicit offset and minute precision for a one-off schedule entry"
+        },
+        "params": {
+          "type": "object",
+          "description": "Literal named parameter overrides for this scheduled run."
         },
         "profile": {
           "type": "string",
@@ -1098,6 +1308,10 @@
         "eval": {
           "type": "string"
         },
+        "title": {
+          "type": "string",
+          "description": "Human-readable label shown in forms instead of the name. The name remains the identifier used in commands and references."
+        },
         "description": {
           "type": "string"
         },
@@ -1281,7 +1495,7 @@
       "properties": {
         "schema": {
           "$ref": "#/definitions/jsonSchemaDeclaration",
-          "description": "JSON Schema declaration used for parameter validation."
+          "description": "JSON Schema declaration used for parameter validation. A relative file path is looked up in the current working directory of the Dagu process, then in the DAG's working_dir, then next to the DAG file as authored (so it also works for a child dispatched to a worker). `~` and `$VAR` in the path expand from the Dagu process environment, not from the DAG's env or base config."
         },
         "values": {
           "type": "object",
@@ -1419,7 +1633,7 @@
         },
         "registry": {
           "$ref": "#/definitions/toolRegistry",
-          "description": "Optional aqua registry override. Omit this to use Dagu's pinned standard aqua registry."
+          "description": "Optional aqua registry override. Omit this to use the latest release of the standard aqua registry."
         },
         "packages": {
           "type": "array",
@@ -1442,9 +1656,9 @@
         },
         "type": {
           "type": "string",
-          "enum": ["standard", "github_content"],
+          "enum": ["standard", "github_content", "local"],
           "default": "standard",
-          "description": "Aqua registry type. Local registries are not supported for worker-local installation."
+          "description": "Aqua registry type. A local registry points to an absolute path on the worker filesystem."
         },
         "repo_owner": {
           "type": "string",
@@ -1457,11 +1671,11 @@
         "ref": {
           "type": "string",
           "minLength": 1,
-          "description": "Registry tag or commit hash. Prefer a commit hash for immutability. Optional for the standard registry; Dagu uses its pinned default commit when omitted. Required for github_content registries."
+          "description": "Registry tag or commit hash. Prefer a commit hash for immutability. Optional for the standard registry; when omitted, Dagu resolves the latest release, cached for 24 hours. Required for github_content registries."
         },
         "path": {
           "type": "string",
-          "description": "Registry file path inside a github_content registry repository."
+          "description": "Repository-relative file for github_content, or worker-absolute file for local registries. POSIX, Windows drive, and UNC absolute paths are accepted."
         }
       },
       "allOf": [
@@ -1474,6 +1688,23 @@
           },
           "then": {
             "required": ["repo_owner", "repo_name", "ref", "path"]
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "type": { "const": "local" }
+            },
+            "required": ["type"]
+          },
+          "then": {
+            "required": ["path"],
+            "properties": {
+              "path": {
+                "minLength": 1,
+                "pattern": "^\\s*(/|[A-Za-z]:[/\\\\]|\\\\\\\\[^\\\\]+\\\\[^\\\\]+)"
+              }
+            }
           }
         }
       ]
@@ -1491,11 +1722,11 @@
     },
     "toolPackageRef": {
       "type": "string",
-      "pattern": "^[^\\s@]+@[^\\s@]+$",
+      "pattern": "^[^\\s@#]+@[^\\s@#]+(#[Ss][Hh][Aa]256:[0-9A-Fa-f]{64})?$",
       "not": {
-        "pattern": "@[Ll][Aa][Tt][Ee][Ss][Tt]$"
+        "pattern": "@[Ll][Aa][Tt][Ee][Ss][Tt](#|$)"
       },
-      "description": "Aqua package shorthand in package@version form, for example jqlang/jq@jq-1.7.1. Prefer immutable commit hashes where aqua supports them."
+      "description": "Aqua package shorthand in package@version form, for example jqlang/jq@jq-1.7.1, optionally followed by #sha256:<64 hex> to pin the artifact. Prefer immutable commit hashes where aqua supports them."
     },
     "toolPackageObject": {
       "type": "object",
@@ -1531,6 +1762,11 @@
         "registry": {
           "type": "string",
           "description": "Optional registry name for this package. Defaults to the configured registry."
+        },
+        "digest": {
+          "type": "string",
+          "pattern": "^[Ss][Hh][Aa]256:[0-9A-Fa-f]{64}$",
+          "description": "SHA-256 of the downloaded artifact as sha256:<64 hex>. The run fails when the installed artifact does not match."
         }
       }
     },
@@ -1693,7 +1929,7 @@
           "oneOf": [
             {
               "type": "string",
-              "description": "File path where the step's standard output (stdout) will be written."
+              "description": "File path where the step's standard output (stdout) will be written. Missing parent directories are created."
             },
             {
               "type": "object",
@@ -1718,7 +1954,7 @@
           "oneOf": [
             {
               "type": "string",
-              "description": "File path where the step's standard error (stderr) will be written."
+              "description": "File path where the step's standard error (stderr) will be written. Missing parent directories are created."
             },
             {
               "type": "object",
@@ -1899,6 +2135,11 @@
               "minimum": 1,
               "description": "Maximum number of times this step will be executed. Once reached, the step stops repeating regardless of other conditions."
             },
+            "on_limit": {
+              "type": "string",
+              "enum": ["fail", "succeed"],
+              "description": "Outcome of an exhausted until loop: fail marks the step failed, succeed (the default) keeps its last result. fail requires repeat: until, a condition, and a limit."
+            },
             "backoff": {
               "oneOf": [
                 {
@@ -2078,12 +2319,17 @@
                     }
                   ]
                 },
+                "separator": {
+                  "type": "string",
+                  "enum": ["newline", "comma", "semicolon", "pipe", "tab", "space"],
+                  "description": "Separator used to split a string item source into items. When omitted, the separator is detected from the resolved string. Requires a string items value."
+                },
                 "max_concurrent": {
                   "type": "integer",
                   "minimum": 1,
                   "maximum": 1000,
                   "default": 10,
-                  "description": "Maximum number of concurrent executions (default: 10, maximum: 1000)"
+                  "description": "Maximum number of concurrent executions (default: defaults.max_concurrent or 10, maximum: 1000)"
                 }
               },
               "required": ["items"],
@@ -2132,7 +2378,7 @@
               "minimum": 1,
               "maximum": 1000,
               "default": 10,
-              "description": "Maximum number of foreach item bodies running concurrently"
+              "description": "Maximum number of foreach item bodies running concurrently (default: defaults.max_concurrent or 10, maximum: 1000)"
             },
             "steps": {
               "type": "array",
@@ -2155,26 +2401,58 @@
           },
           "description": "Inline item-body iteration. The body steps run once for each item and may publish collected outputs."
         },
-        "worker_selector": {
+        "nodes": {
           "oneOf": [
             {
-              "type": "object",
-              "additionalProperties": {
-                "oneOf": [
-                  { "type": "string" },
-                  { "type": "number" },
-                  { "type": "boolean" }
-                ]
-              },
-              "description": "Key-value pairs specifying worker label requirements. Values can be strings, numbers, or booleans (non-string values are coerced to strings). For example: {\"gpu\": true, \"memory\": \"64G\"} requires a worker with gpu=true and memory=64G labels."
+              "type": "string",
+              "minLength": 1,
+              "description": "Node selector: label filter terms separated by commas, such as web,env=prod,!canary."
             },
             {
-              "type": "string",
-              "enum": ["local"],
-              "description": "Set to \"local\" to force this step to run locally even when the server default execution mode is distributed."
+              "type": "array",
+              "minItems": 1,
+              "items": { "type": "string", "minLength": 1 },
+              "description": "Node selector as a list of label filter terms."
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["labels"],
+              "properties": {
+                "labels": {
+                  "oneOf": [
+                    { "type": "string", "minLength": 1 },
+                    { "type": "array", "minItems": 1, "items": { "type": "string", "minLength": 1 } }
+                  ],
+                  "description": "Node selector: label filter terms, as a comma-separated string or a list."
+                },
+                "max_concurrent": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 1000,
+                  "default": 1,
+                  "description": "Nodes running at once. Defaults to 1, one node at a time."
+                },
+                "keep_going": {
+                  "type": "boolean",
+                  "default": false,
+                  "description": "Start the remaining nodes after one fails. Defaults to false."
+                }
+              }
             }
           ],
-          "description": "Worker selection for this step. Use a map of label key-value pairs to target specific workers, or the string \"local\" to force local execution. Map keys and values support variable substitution (e.g. ${VAR}) resolved from the runtime environment; parallel sub-DAG children can reference the item via ${ITEM}. The string form \"local\" is literal."
+          "description": "Run the step once per inventory node the selector matches (RFC 013). Allowed on dag.run, whose child DAG must declare node: required, and on command steps (run, command, script, ssh.run, sftp.*)."
+        },
+        "worker_selector": {
+          "type": "object",
+          "additionalProperties": {
+            "oneOf": [
+              { "type": "string" },
+              { "type": "number" },
+              { "type": "boolean" }
+            ]
+          },
+          "description": "Worker labels for a sub-DAG step. Values can be strings, numbers, or booleans (non-string values are coerced to strings). For example: {\"gpu\": true, \"memory\": \"64G\"} requires a worker with gpu=true and memory=64G labels. Use a map of label key-value pairs to target specific workers. Map keys and values support variable substitution (e.g. ${VAR}) resolved from the runtime environment; parallel sub-DAG children can reference the item via ${ITEM}."
         },
         "env": {
           "oneOf": [
@@ -2472,7 +2750,7 @@
           "then": {
             "required": ["with"],
             "properties": {
-              "with": { "$ref": "#/definitions/commandActionConfig" }
+              "with": { "$ref": "#/definitions/sshRunActionConfig" }
             }
           }
         },
@@ -2579,6 +2857,18 @@
             "required": ["with"],
             "properties": {
               "with": { "$ref": "#/definitions/dataConvertActionConfig" }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": { "action": { "const": "data.filter" } },
+            "required": ["action"]
+          },
+          "then": {
+            "required": ["with"],
+            "properties": {
+              "with": { "$ref": "#/definitions/dataFilterActionConfig" }
             }
           }
         },
@@ -2873,6 +3163,42 @@
             "required": ["with"],
             "properties": {
               "with": { "$ref": "#/definitions/harnessRunActionConfig" }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": { "action": { "const": "a2a.send" } },
+            "required": ["action"]
+          },
+          "then": {
+            "required": ["with"],
+            "properties": {
+              "with": { "$ref": "#/definitions/a2aSendActionConfig" }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": { "action": { "const": "a2a.get_task" } },
+            "required": ["action"]
+          },
+          "then": {
+            "required": ["with"],
+            "properties": {
+              "with": { "$ref": "#/definitions/a2aGetTaskActionConfig" }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": { "action": { "const": "mcp.call" } },
+            "required": ["action"]
+          },
+          "then": {
+            "required": ["with"],
+            "properties": {
+              "with": { "$ref": "#/definitions/mcpCallActionConfig" }
             }
           }
         },
@@ -3623,6 +3949,94 @@
       },
       "description": "Container configuration object. Either 'exec' (to run in an existing container) or 'image' (to create a new container) must be specified, but not both."
     },
+    "sshKey": {
+      "oneOf": [
+        {
+          "type": "string",
+          "description": "Path to the private key file."
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["file"],
+          "properties": {
+            "file": {
+              "type": "string",
+              "minLength": 1,
+              "description": "Path to the private key file."
+            }
+          }
+        },
+        { "$ref": "#/definitions/sshSecretCredential" }
+      ],
+      "description": "SSH private key: a file path, {file: <path>}, or {secret: <ref>}. If not specified, defaults are tried: ~/.ssh/id_rsa, ~/.ssh/id_ecdsa, ~/.ssh/id_ed25519, ~/.ssh/id_dsa."
+    },
+    "sshPassword": {
+      "oneOf": [
+        { "type": "string" },
+        { "$ref": "#/definitions/sshSecretCredential" }
+      ],
+      "description": "SSH password: a string or {secret: <ref>}. Used only when no key is set."
+    },
+    "sshPassphrase": {
+      "oneOf": [
+        { "type": "string" },
+        { "$ref": "#/definitions/sshSecretCredential" }
+      ],
+      "description": "Passphrase of an encrypted private key, including a default key: a string or {secret: <ref>}. Ignored when the key is not encrypted."
+    },
+    "sshSecretCredential": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["secret"],
+      "properties": {
+        "secret": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9-]*(/[a-z0-9][a-z0-9-]*)*$",
+          "description": "Registry ref of a Dagu-managed secret, resolved once at run start in the DAG's workspace, then the global workspace. It is literal: ${...} is not resolved."
+        }
+      },
+      "description": "A credential read from the secret registry."
+    },
+    "sshBastionConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "host": {
+          "type": "string",
+          "description": "Bastion host address."
+        },
+        "port": {
+          "oneOf": [{ "type": "string" }, { "type": "integer" }],
+          "description": "Bastion SSH port."
+        },
+        "user": {
+          "type": "string",
+          "description": "Bastion SSH username."
+        },
+        "key": { "$ref": "#/definitions/sshKey" },
+        "password": { "$ref": "#/definitions/sshPassword" },
+        "passphrase": { "$ref": "#/definitions/sshPassphrase" }
+      },
+      "description": "Bastion/jump host configuration."
+    },
+    "sshRunActionConfig": {
+      "type": "object",
+      "required": ["command"],
+      "additionalProperties": true,
+      "properties": {
+        "command": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Command to run on the remote host."
+        },
+        "key": { "$ref": "#/definitions/sshKey" },
+        "password": { "$ref": "#/definitions/sshPassword" },
+        "passphrase": { "$ref": "#/definitions/sshPassphrase" },
+        "bastion": { "$ref": "#/definitions/sshBastionConfig" }
+      },
+      "description": "ssh.run configuration: the remote command and the SSH connection fields, which replace the DAG-level ssh."
+    },
     "sshConfig": {
       "type": "object",
       "additionalProperties": false,
@@ -3647,14 +4061,9 @@
           "default": "22",
           "description": "SSH port number. Defaults to 22."
         },
-        "key": {
-          "type": "string",
-          "description": "Path to the SSH private key file. If not specified, defaults are tried: ~/.ssh/id_rsa, ~/.ssh/id_ecdsa, ~/.ssh/id_ed25519, ~/.ssh/id_dsa."
-        },
-        "password": {
-          "type": "string",
-          "description": "SSH password for authentication (not recommended; prefer key-based auth)."
-        },
+        "key": { "$ref": "#/definitions/sshKey" },
+        "password": { "$ref": "#/definitions/sshPassword" },
+        "passphrase": { "$ref": "#/definitions/sshPassphrase" },
         "strict_host_key": {
           "type": "boolean",
           "default": true,
@@ -3680,7 +4089,12 @@
             }
           ],
           "description": "Shell for remote command execution. Commands are wrapped as: shell -c 'command'. Providing arguments (via string or array form) enables shell features like variable expansion, pipes, and command chaining on the remote server."
-        }
+        },
+        "timeout": {
+          "type": "string",
+          "description": "Connection timeout such as '30s' or '1m'. Defaults to 30s."
+        },
+        "bastion": { "$ref": "#/definitions/sshBastionConfig" }
       },
       "required": ["user", "host"],
       "description": "SSH configuration for remote command execution. Can be specified at DAG level for reuse across steps, or at step level for specific overrides. Password authentication is supported but key-based auth is recommended."
@@ -3923,6 +4337,12 @@
           "type": "boolean",
           "description": "Skip TLS certificate verification. WARNING: Only use for testing with self-signed certificates."
         },
+        "status_exit_codes": {
+          "type": "object",
+          "propertyNames": { "pattern": "^[3-5]([0-9]{2}|xx)$" },
+          "additionalProperties": { "type": "integer", "minimum": 0, "maximum": 255 },
+          "description": "Map a non-2xx HTTP status code (e.g. \"404\") or class (e.g. \"5xx\") to the step exit code (0-255). An exact code wins over a class. A status mapped to 0 is a success; an unmapped one exits 1."
+        },
         "output": {
           "type": "string",
           "minLength": 1,
@@ -3964,14 +4384,9 @@
           "default": "22",
           "description": "SSH port number. Defaults to 22."
         },
-        "key": {
-          "type": "string",
-          "description": "Path to SSH private key file. If not specified, defaults are tried: ~/.ssh/id_rsa, ~/.ssh/id_ecdsa, ~/.ssh/id_ed25519, ~/.ssh/id_dsa."
-        },
-        "password": {
-          "type": "string",
-          "description": "SSH password for authentication. Not recommended; prefer key-based authentication."
-        },
+        "key": { "$ref": "#/definitions/sshKey" },
+        "password": { "$ref": "#/definitions/sshPassword" },
+        "passphrase": { "$ref": "#/definitions/sshPassphrase" },
         "strict_host_key": {
           "type": "boolean",
           "default": true,
@@ -4023,14 +4438,9 @@
           "default": "22",
           "description": "SSH port number. Defaults to 22."
         },
-        "key": {
-          "type": "string",
-          "description": "Path to SSH private key file. If not specified, defaults are tried: ~/.ssh/id_rsa, ~/.ssh/id_ecdsa, ~/.ssh/id_ed25519, ~/.ssh/id_dsa."
-        },
-        "password": {
-          "type": "string",
-          "description": "SSH password for authentication. Not recommended; prefer key-based authentication."
-        },
+        "key": { "$ref": "#/definitions/sshKey" },
+        "password": { "$ref": "#/definitions/sshPassword" },
+        "passphrase": { "$ref": "#/definitions/sshPassphrase" },
         "strict_host_key": {
           "type": "boolean",
           "default": true,
@@ -4061,33 +4471,7 @@
           "minLength": 1,
           "description": "Destination path. For upload, this is a remote path; for download, this is a local path."
         },
-        "bastion": {
-          "type": "object",
-          "additionalProperties": false,
-          "properties": {
-            "host": {
-              "type": "string",
-              "description": "Bastion host address."
-            },
-            "port": {
-              "oneOf": [{ "type": "string" }, { "type": "integer" }],
-              "description": "Bastion SSH port."
-            },
-            "user": {
-              "type": "string",
-              "description": "Bastion SSH username."
-            },
-            "key": {
-              "type": "string",
-              "description": "Path to bastion private key file."
-            },
-            "password": {
-              "type": "string",
-              "description": "Bastion SSH password."
-            }
-          },
-          "description": "Bastion/jump host configuration."
-        }
+        "bastion": { "$ref": "#/definitions/sshBastionConfig" }
       },
       "description": "SFTP executor configuration for file transfers over SSH."
     },
@@ -4238,8 +4622,97 @@
         "skip_tls_verify": {
           "type": "boolean",
           "description": "Accept any server certificate, such as a self-signed one."
+        },
+        "tls_cert_sha256": {
+          "type": "string",
+          "pattern": "^\\s*([0-9A-Fa-f]{2}:?){31}[0-9A-Fa-f]{2}\\s*$",
+          "description": "SHA-256 fingerprint of the server's leaf certificate, as 64 hex characters (colons allowed). Chain verification is skipped and the connection fails unless the certificate matches."
         }
       }
+    },
+    "smtpOAuth": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["provider"],
+      "properties": {
+        "provider": {
+          "type": "string",
+          "enum": ["microsoft", "google_service_account", "google_refresh"],
+          "description": "OAuth provider. Sets the default SMTP host and port when smtp.host is omitted."
+        },
+        "tenant_id": {
+          "type": "string",
+          "description": "Microsoft Entra tenant. Required for microsoft."
+        },
+        "client_id": {
+          "type": "string",
+          "description": "OAuth client ID. Required for microsoft and google_refresh."
+        },
+        "client_secret": {
+          "type": "string",
+          "description": "OAuth client secret. Required for microsoft and google_refresh."
+        },
+        "service_account_json": {
+          "type": "string",
+          "description": "Google service account key JSON. Required for google_service_account."
+        },
+        "refresh_token": {
+          "type": "string",
+          "description": "Refresh token. Required for google_refresh."
+        }
+      },
+      "allOf": [
+        {
+          "if": { "properties": { "provider": { "const": "microsoft" } } },
+          "then": {
+            "required": ["tenant_id", "client_id", "client_secret"],
+            "properties": {
+              "tenant_id": { "pattern": "\\S" },
+              "client_id": { "pattern": "\\S" },
+              "client_secret": { "pattern": "\\S" }
+            },
+            "not": {
+              "anyOf": [
+                { "required": ["service_account_json"], "properties": { "service_account_json": { "pattern": "\\S" } } },
+                { "required": ["refresh_token"], "properties": { "refresh_token": { "pattern": "\\S" } } }
+              ]
+            }
+          }
+        },
+        {
+          "if": { "properties": { "provider": { "const": "google_service_account" } } },
+          "then": {
+            "required": ["service_account_json"],
+            "properties": { "service_account_json": { "pattern": "\\S" } },
+            "not": {
+              "anyOf": [
+                { "required": ["tenant_id"], "properties": { "tenant_id": { "pattern": "\\S" } } },
+                { "required": ["client_id"], "properties": { "client_id": { "pattern": "\\S" } } },
+                { "required": ["client_secret"], "properties": { "client_secret": { "pattern": "\\S" } } },
+                { "required": ["refresh_token"], "properties": { "refresh_token": { "pattern": "\\S" } } }
+              ]
+            }
+          }
+        },
+        {
+          "if": { "properties": { "provider": { "const": "google_refresh" } } },
+          "then": {
+            "required": ["client_id", "client_secret", "refresh_token"],
+            "properties": {
+              "client_id": { "pattern": "\\S" },
+              "client_secret": { "pattern": "\\S" },
+              "refresh_token": { "pattern": "\\S" }
+            },
+            "not": {
+              "anyOf": [
+                { "required": ["tenant_id"], "properties": { "tenant_id": { "pattern": "\\S" } } },
+                { "required": ["service_account_json"], "properties": { "service_account_json": { "pattern": "\\S" } } }
+              ]
+            }
+          }
+        }
+      ],
+      "description": "OAuth 2.0 credentials for SMTP. smtp.username names the mailbox to authenticate as."
     },
     "mailAccountOAuth": {
       "type": "object",
@@ -4535,24 +5008,6 @@
           "type": "string",
           "description": "PostgreSQL connection string. Format: postgres://user:pass@host:port/dbname?sslmode=disable"
         },
-        "max_open_conns": {
-          "type": "integer",
-          "minimum": 1,
-          "default": 5,
-          "description": "Maximum number of open connections. Default: 5."
-        },
-        "max_idle_conns": {
-          "type": "integer",
-          "minimum": 0,
-          "default": 2,
-          "description": "Maximum number of idle connections. Default: 2."
-        },
-        "conn_max_lifetime": {
-          "type": "integer",
-          "minimum": 0,
-          "default": 300,
-          "description": "Maximum connection lifetime in seconds. 0 = no limit. Default: 300."
-        },
         "params": {
           "oneOf": [
             {
@@ -4636,18 +5091,6 @@
           "type": "string",
           "description": "SQLite connection string. Format: file:./path/to/db.sqlite or :memory: for in-memory database."
         },
-        "max_open_conns": {
-          "type": "integer",
-          "minimum": 1,
-          "default": 5,
-          "description": "Maximum number of open connections. Default: 5. Recommended: 1 for SQLite."
-        },
-        "max_idle_conns": {
-          "type": "integer",
-          "minimum": 0,
-          "default": 2,
-          "description": "Maximum number of idle connections. Default: 2."
-        },
         "params": {
           "oneOf": [
             {
@@ -4673,9 +5116,23 @@
           "type": "boolean",
           "description": "Wrap execution in a transaction."
         },
+        "isolation_level": {
+          "type": "string",
+          "enum": [
+            "default",
+            "read_committed",
+            "repeatable_read",
+            "serializable"
+          ],
+          "description": "Transaction isolation level."
+        },
         "file_lock": {
           "type": "boolean",
           "description": "Use file locking for exclusive database access. Creates a .lock file."
+        },
+        "shared_memory": {
+          "type": "boolean",
+          "description": "Enable shared cache for :memory: databases to share data across DAG steps."
         },
         "output_format": {
           "type": "string",
@@ -5141,7 +5598,7 @@
               "type": "integer",
               "minimum": 0,
               "default": 10485760,
-              "description": "Maximum result size in bytes. Default: 10MB."
+              "description": "Largest result output in bytes. A larger result fails the step and writes nothing. 0 means no limit. Default: 10MB."
             }
           }
         }
@@ -5332,6 +5789,20 @@
       },
       "description": "Reusable named custom harness definitions. Null entries remove inherited definitions from base config."
     },
+    "harnessProvider": {
+      "anyOf": [
+        {
+          "type": "string",
+          "enum": ["aider", "amp", "claude", "cline", "codex", "copilot", "cursor", "deepseek", "droid", "gemini", "goose", "kilo", "kiro", "opencode", "pi", "qwen"],
+          "description": "Built-in CLI harness provider."
+        },
+        {
+          "type": "string",
+          "description": "Custom harness from the top-level harnesses, or a ${VAR} reference."
+        }
+      ],
+      "description": "Harness provider name: a built-in CLI provider or a custom top-level harnesses entry. Supports ${VAR} interpolation."
+    },
     "harnessProviderConfig": {
       "type": "object",
       "propertyNames": {
@@ -5341,8 +5812,7 @@
       },
       "properties": {
         "provider": {
-          "type": "string",
-          "description": "Harness provider name. Use a built-in CLI provider (aider, amp, claude, cline, codex, copilot, cursor, deepseek, droid, gemini, goose, kilo, kiro, opencode, pi, or qwen) or a custom top-level harnesses entry. Supports ${VAR} interpolation."
+          "$ref": "#/definitions/harnessProvider"
         },
         "model": {
           "type": "string",
@@ -5364,8 +5834,7 @@
       },
       "properties": {
         "provider": {
-          "type": "string",
-          "description": "Harness provider name. Use a built-in CLI provider (aider, amp, claude, cline, codex, copilot, cursor, deepseek, droid, gemini, goose, kilo, kiro, opencode, pi, or qwen) or a custom top-level harnesses entry. Supports ${VAR} interpolation."
+          "$ref": "#/definitions/harnessProvider"
         },
         "fallback": {
           "type": "array",
@@ -6544,7 +7013,6 @@
         {
           "enum": [
             "openai",
-            "openai-codex",
             "anthropic",
             "gemini",
             "google",
@@ -6561,11 +7029,16 @@
           ]
         },
         {
-          "pattern": "\\$\\{[^}]+\\}",
-          "description": "Value reference resolved at runtime, e.g. ${params.PROVIDER} or ${env.LLM_PROVIDER}."
+          "pattern": "\\$\\{[^}]+\\}|\\$[A-Za-z0-9_]\\w*\\.\\S+",
+          "description": "Value reference resolved at runtime, e.g. ${params.PROVIDER}, ${env.LLM_PROVIDER}, or $fetch.stdout."
         }
       ],
       "description": "LLM provider name. Supports value references such as ${params.PROVIDER} resolved when the step runs."
+    },
+    "llmProviderOrder": {
+      "type": "array",
+      "items": { "type": "string" },
+      "description": "OpenRouter upstream providers to try first, in order, such as [azure/eu]. A model entry's provider_order replaces the shared one. Only the openrouter provider accepts it."
     },
     "llmConfig": {
       "type": "object",
@@ -6590,7 +7063,8 @@
                   "max_tokens": { "type": "integer" },
                   "top_p": { "type": "number" },
                   "base_url": { "type": "string" },
-                  "api_key_name": { "type": "string" }
+                  "api_key_name": { "type": "string" },
+                  "provider_order": { "$ref": "#/definitions/llmProviderOrder" }
                 }
               }
             }
@@ -6626,6 +7100,9 @@
           "type": "string",
           "description": "Name of the environment variable containing the API key. If not specified, the default for the provider is used (e.g., OPENAI_API_KEY)."
         },
+        "provider_order": {
+          "$ref": "#/definitions/llmProviderOrder"
+        },
         "stream": {
           "type": "boolean",
           "default": true,
@@ -6647,6 +7124,16 @@
           "default": 524288,
           "description": "Maximum UTF-8 byte size of one agent-facing tool observation. Only valid in an agent DAG's root llm configuration. Set to zero to disable the limit. The full step output remains stored on the step."
         },
+        "tools": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 },
+          "description": "Names of DAGs that chat.completion steps may call as tools."
+        },
+        "max_tool_iterations": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Maximum tool-calling rounds for a chat.completion step, 10 by default. In an agent DAG root, the maximum agent turns, 50 by default."
+        },
         "observation_keep_recent": {
           "type": "integer",
           "minimum": 0,
@@ -6656,6 +7143,15 @@
         "web_search": {
           "$ref": "#/definitions/webSearchConfig",
           "description": "Provider-native web search configuration. Supported by Anthropic, Gemini, and OpenRouter."
+        },
+        "files": {
+          "$ref": "#/definitions/modelFiles"
+        },
+        "max_file_chars": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 1000000,
+          "description": "Maximum characters of text the files of a chat.completion step may hold together, 1,000,000 by default. Raise it for a model whose context window holds more, lower it for one that holds less."
         }
       },
       "description": "LLM configuration. Supports OpenAI, Anthropic, Google Gemini, OpenRouter, and local models (Ollama/vLLM)."
@@ -6774,6 +7270,8 @@
         "ssh",
         "s3",
         "jq",
+        "mcp",
+        "a2a",
         "dag",
         "subworkflow",
         "parallel",
@@ -6812,6 +7310,8 @@
         {
           "type": "string",
           "enum": [
+            "a2a.get_task",
+            "a2a.send",
             "archive.create",
             "archive.extract",
             "archive.list",
@@ -6829,6 +7329,7 @@
             "dag.run",
             "data.convert",
             "data.pick",
+            "data.filter",
             "decision.evaluate",
             "docker.run",
             "exec",
@@ -6854,6 +7355,7 @@
             "mail.organize",
             "mail.search",
             "mail.send",
+            "mcp.call",
             "noop",
             "outputs.write",
             "postgres.import",
@@ -7158,7 +7660,7 @@
           "type": "string",
           "minLength": 1,
           "pattern": "\\S",
-          "description": "Instructions shown to the operator completing the task."
+          "description": "Instructions shown to the operator completing the task. The web UI renders them as Markdown."
         },
         "form": {
           "$ref": "#/definitions/humanTaskFormSchema",
@@ -7327,6 +7829,143 @@
       },
       "description": "Labeled scalar choice for a human task form property."
     },
+    "a2aSendActionConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["agent_url", "message"],
+      "properties": {
+        "agent_url": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^(https://[^?#@/]*(/[^?#]*)?|[^?#]*\\$\\{[^?#]*)$",
+          "description": "HTTPS URL of the agent. Its Agent Card is read from /.well-known/agent-card.json below it. Must not contain credentials, a query string, or a fragment."
+        },
+        "message": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Text of the user message to send."
+        },
+        "headers": {
+          "type": "object",
+          "propertyNames": {
+            "not": { "pattern": "^([cC][oO][nN][tT][eE][nN][tT]-[tT][yY][pP][eE]|[aA][cC][cC][eE][pP][tT]|[aA]2[aA]-[vV][eE][rR][sS][iI][oO][nN]|[hH][oO][sS][tT]|[cC][oO][nN][tT][eE][nN][tT]-[lL][eE][nN][gG][tT][hH]|[iI][dD][eE][mM][pP][oO][tT][eE][nN][cC][yY]-[kK][eE][yY]|[xX]-[iI][dD][eE][mM][pP][oO][tT][eE][nN][cC][yY]-[kK][eE][yY])$" }
+          },
+          "additionalProperties": { "type": "string" },
+          "description": "HTTP headers for Agent Card and JSON-RPC requests to the agent_url origin only, for example Authorization: Bearer ${SECRET}. Content-Type, Accept, A2A-Version, Host, Content-Length, Idempotency-Key, and X-Idempotency-Key are reserved and rejected."
+        },
+        "tenant": {
+          "type": "string",
+          "description": "Tenant to route to. Defaults to the tenant of the selected Agent Card interface."
+        },
+        "context_id": {
+          "type": "string",
+          "description": "Context to continue."
+        },
+        "message_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512,
+          "pattern": "^[^\\x00-\\x1f\\x7f]+$",
+          "description": "messageId to send, as given. At most 512 characters without control characters. Defaults to a UUIDv5 of the run attempt ID, step name, repeat index, and message, so a step retry resends the same ID."
+        },
+        "return_immediately": {
+          "type": "boolean",
+          "description": "Request nonblocking execution. Defaults to true."
+        }
+      },
+      "description": "Configuration for action: a2a.send."
+    },
+    "a2aGetTaskActionConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["agent_url", "task_id"],
+      "properties": {
+        "agent_url": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^(https://[^?#@/]*(/[^?#]*)?|[^?#]*\\$\\{[^?#]*)$",
+          "description": "HTTPS URL of the agent. Its Agent Card is read from /.well-known/agent-card.json below it. Must not contain credentials, a query string, or a fragment."
+        },
+        "task_id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "ID of the task to read, for example ${SEND.task_id}."
+        },
+        "headers": {
+          "type": "object",
+          "propertyNames": {
+            "not": { "pattern": "^([cC][oO][nN][tT][eE][nN][tT]-[tT][yY][pP][eE]|[aA][cC][cC][eE][pP][tT]|[aA]2[aA]-[vV][eE][rR][sS][iI][oO][nN]|[hH][oO][sS][tT]|[cC][oO][nN][tT][eE][nN][tT]-[lL][eE][nN][gG][tT][hH]|[iI][dD][eE][mM][pP][oO][tT][eE][nN][cC][yY]-[kK][eE][yY]|[xX]-[iI][dD][eE][mM][pP][oO][tT][eE][nN][cC][yY]-[kK][eE][yY])$" }
+          },
+          "additionalProperties": { "type": "string" },
+          "description": "HTTP headers for Agent Card and JSON-RPC requests to the agent_url origin only, for example Authorization: Bearer ${SECRET}. Content-Type, Accept, A2A-Version, Host, Content-Length, Idempotency-Key, and X-Idempotency-Key are reserved and rejected."
+        },
+        "tenant": {
+          "type": "string",
+          "description": "Tenant to route to. Defaults to the tenant of the selected Agent Card interface."
+        },
+        "history_length": {
+          "oneOf": [
+            { "type": "integer", "minimum": 0 },
+            { "type": "string" }
+          ],
+          "description": "Number of most recent history messages to return, or a whole-value reference resolving to an integer."
+        }
+      },
+      "description": "Configuration for action: a2a.get_task."
+    },
+    "mcpCallActionConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["tool"],
+      "anyOf": [
+        { "required": ["url"] },
+        { "required": ["connection"] }
+      ],
+      "dependencies": { "server": ["connection"] },
+      "properties": {
+        "url": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Streamable HTTP MCP endpoint (http or https). Must not contain credentials. Required without connection; with one, it must be HTTPS on the connection's bound hosts."
+        },
+        "tool": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Name of the MCP tool to call."
+        },
+        "connection": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Name of the connection whose token the call sends, in place of url and an Authorization header. A literal name."
+        },
+        "server": {
+          "type": "string",
+          "minLength": 1,
+          "description": "The connection's service to call, such as gmail, whose MCP server the call uses unless url is set. A literal name. Requires connection."
+        },
+        "arguments": {
+          "oneOf": [
+            { "type": "object" },
+            { "type": "string" }
+          ],
+          "description": "JSON arguments passed to the tool, or a whole-value reference such as ${params.args} that resolves to a JSON object."
+        },
+        "headers": {
+          "type": "object",
+          "additionalProperties": { "type": "string" },
+          "description": "HTTP headers sent with every request, for example Authorization: Bearer ${SECRET}. With connection, Authorization is not allowed."
+        },
+        "include_raw": {
+          "type": "boolean",
+          "description": "Also emit the unmodified MCP tool result under raw."
+        },
+        "save_binary": {
+          "type": "boolean",
+          "description": "Save image, audio, and blob resource data as run artifacts and output each file's path instead of base64. Enables artifacts for the DAG."
+        }
+      },
+      "description": "Configuration for action: mcp.call."
+    },
     "jqFilterActionConfig": {
       "type": "object",
       "required": ["filter"],
@@ -7436,6 +8075,46 @@
       },
       "description": "Configuration for action: data.convert."
     },
+    "dataFilterActionConfig": {
+      "type": "object",
+      "required": ["from", "where"],
+      "oneOf": [{ "required": ["data"] }, { "required": ["input"] }],
+      "additionalProperties": false,
+      "properties": {
+        "from": { "type": "string", "enum": ["json", "yaml", "csv", "tsv", "text"], "description": "Input format." },
+        "to": { "type": "string", "enum": ["json", "yaml", "csv", "tsv", "text"], "description": "Output format of the kept rows. Defaults to json." },
+        "data": { "description": "Inline data to read." },
+        "input": { "type": "string", "description": "File path to read input from." },
+        "select": { "type": "string", "minLength": 1, "description": "jq-style path to the list of rows within the input." },
+        "where": {
+          "type": "object",
+          "minProperties": 1,
+          "description": "The condition each named field of a row must meet; a row passes when all hold. A field takes one kind: min and max read the value as a number (4,280万円 reads as 42800000, 徒歩4分 as 4); from, to, and within read it as a date (2026/11/12, 1983年5月, 昭和58年5月); is, any, and none compare text.",
+          "additionalProperties": {
+            "type": "object",
+            "minProperties": 1,
+            "additionalProperties": false,
+            "properties": {
+              "min": { "type": ["number", "string"], "description": "Lowest number kept." },
+              "max": { "type": ["number", "string"], "description": "Highest number kept." },
+              "from": { "type": "string", "description": "Earliest date kept, as 1981, 1981-06, or 1981-06-01, inclusive." },
+              "to": { "type": "string", "description": "Latest date kept, inclusive to the end of the year, month, or day it names." },
+              "within": { "type": ["string", "integer"], "description": "Keeps dates no more than this many days before today, as 7d, 2w, or 7." },
+              "is": { "type": "string", "description": "Text the value must be." },
+              "any": { "type": ["string", "array"], "items": { "type": "string" }, "description": "Texts the value must contain one of." },
+              "none": { "type": ["string", "array"], "items": { "type": "string" }, "description": "Texts the value must contain none of." }
+            }
+          }
+        },
+        "sort": { "type": ["string", "array"], "items": { "type": "string" }, "description": "Fields to order the kept rows by, each with - before it to sort descending." },
+        "limit": { "type": "integer", "minimum": 0, "description": "Most rows to keep after sorting; 0 keeps every row." },
+        "has_header": { "type": "boolean", "description": "Whether CSV or TSV input has a header row. Defaults to true." },
+        "headers": { "type": "boolean", "description": "Include a header row for CSV or TSV output. Defaults to true." },
+        "delimiter": { "type": "string", "minLength": 1, "maxLength": 1, "description": "Single-character delimiter override for CSV or TSV input and output." },
+        "columns": { "type": "array", "items": { "type": "string" }, "description": "Column names for headerless CSV/TSV input or CSV/TSV output ordering." }
+      },
+      "description": "Configuration for action: data.filter."
+    },
     "dataPickActionConfig": {
       "type": "object",
       "required": ["from", "select"],
@@ -7517,7 +8196,7 @@
               "minLength": 1
             }
           },
-          "description": "Map of patterns to target step names. A pattern is an exact string, a regex with 're:' prefix, or a numeric comparison with 'num:' prefix (e.g., 'num:>=0.8'). A step listed under several patterns runs once when any of them matches."
+          "description": "Map of patterns to target steps, each named by step id or name. A pattern is an exact string, a regex with 're:' prefix, or a numeric comparison with 'num:' prefix (e.g., 'num:>=0.8'). A step listed under several patterns runs once when any of them matches."
         }
       },
       "description": "Configuration for action: router.route."
@@ -7672,9 +8351,28 @@
             "$ref": "#/definitions/llmMessage"
           },
           "description": "Explicit chat messages."
+        },
+        "files": {
+          "$ref": "#/definitions/modelFiles"
+        },
+        "max_file_chars": {
+          "$ref": "#/definitions/llmConfig/properties/max_file_chars"
+        },
+        "provider": {
+          "$ref": "#/definitions/llmConfig/properties/provider"
+        },
+        "model": {
+          "$ref": "#/definitions/llmConfig/properties/model"
         }
       },
       "description": "Configuration for action: chat.completion."
+    },
+    "modelFiles": {
+      "oneOf": [
+        { "type": "string", "minLength": 1 },
+        { "type": "array", "minItems": 1, "items": { "type": "string", "minLength": 1 } }
+      ],
+      "description": "Files the model reads with the prompt: paths or glob patterns, one per entry or per line, or a list an earlier step published, such as the emails mail.search found with their attachments saved. PDF, Word (.docx), Excel (.xlsx) and text files are given as text, images as images, and a PDF page without text as an image."
     },
     "browserExtractActionConfig": {
       "type": "object",
@@ -7784,10 +8482,26 @@
           "default": "on_failure",
           "description": "Automatic screenshots stored as run artifacts, unmasked: on_failure only when the step fails, final also at the end of a successful step, each also after every operation, never none."
         },
+        "on_confirm": {
+          "type": "string",
+          "enum": ["accept", "dismiss", "fail"],
+          "default": "accept",
+          "description": "What a confirm dialog gets: accept agrees to it, dismiss cancels it, fail cancels it and fails the operation that opened it with the dialog's message. Alerts, prompts, and beforeunload dialogs are always accepted."
+        },
         "profile": {
           "type": "string",
           "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$",
           "description": "Persistent profile name. Cookies and storage are kept across runs; runs sharing a profile wait for each other."
+        },
+        "share": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$",
+          "description": "Shared browser name. The steps of a run that give the same name use one browser in turn, each starting on the page the step before left, signed in as it left it; it closes when the run ends. They give the same headless, executable, viewport, proxy, profile, client_certificates, and write_gate."
+        },
+        "write_gate": {
+          "type": "string",
+          "enum": ["off", "record", "ask", "rehearse"],
+          "description": "Write gate mode: rehearse blocks the writes the page sends (any request but GET, HEAD, or OPTIONS), except sign-ins the host's browser.write_policy lists, and reports what it would have sent; the step stops at the first blocked write of the work and ends partially succeeded. record sends only the writes an act's approved commit points name, replaying that act's recorded actions, and fails the step with write_blocked on any other. ask does what record does and, before each act or upload that is a commit point, waits for a person to answer once, session, reject, or skip, which ends the step there, sending nothing further. The browser runs in the stricter of this and the host's browser.write_gate, so a step can only tighten it."
         },
         "client_certificates": {
           "type": "array",
@@ -7973,7 +8687,32 @@
           "required": ["instruction", "schema"],
           "properties": {
             "instruction": { "type": "string", "minLength": 1 },
-            "schema": { "$ref": "#/definitions/extractSchema" }
+            "schema": { "$ref": "#/definitions/extractSchema" },
+            "pages": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["next"],
+              "properties": {
+                "next": {
+                  "type": "string",
+                  "minLength": 1,
+                  "description": "The act that turns to the next page, such as 'Click the Next page button'. It is recorded and replayed like an act."
+                },
+                "max": {
+                  "type": "integer",
+                  "minimum": 2,
+                  "maximum": 100,
+                  "default": 20,
+                  "description": "The most pages read, the first included."
+                },
+                "within": {
+                  "type": "string",
+                  "default": "10s",
+                  "description": "How long a page gets to change after next before the list counts as ended."
+                }
+              },
+              "description": "Read a list across the pages a button turns: the items of the schema's top-level array properties are collected from every page, in order. The list ends when next finds nothing to click, the page does not change, or a page gives the items the page before gave."
+            }
           },
           "description": "Extract structured data from the page into step outputs."
         },
@@ -8004,7 +8743,7 @@
         },
         "screenshot": {
           "type": "string",
-          "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$",
+          "pattern": "^[\\p{L}\\p{N}][\\p{L}\\p{M}\\p{N}._-]*$",
           "description": "Save a screenshot with this name as a run artifact."
         },
         "ask": {
@@ -8084,6 +8823,11 @@
           "additionalProperties": { "type": "string" },
           "description": "Values referenced as %name% in act instructions. The model sees only the names; the values are typed for it."
         },
+        "visible": {
+          "type": "array",
+          "items": { "type": "string", "pattern": "^[A-Za-z_][A-Za-z0-9_]*$" },
+          "description": "Names of variables that are not secret whose values the model may see, such as an item to choose from a list. An element it chooses by such a value is recorded by the placeholder."
+        },
         "screenshots": { "$ref": "#/definitions/computerScreenshots" },
         "ai": { "$ref": "#/definitions/computerAI" },
         "cache": {
@@ -8124,6 +8868,47 @@
           "type": "boolean",
           "default": true,
           "description": "Maximize the front window before each operation looks at the screen, so the app is operated at one size every run and recordings replay. A dialog, a window of fixed size, and a window already maximized are left as they are. Set false to keep windows at their size."
+        },
+        "marks": {
+          "type": "boolean",
+          "description": "Show a person at the desktop where each action lands, just before it acts: a frame around the element a step presses or sets, the point it clicks, or the field or window it types into, labelled with the step's name and the action. A mark takes no focus or input, lets clicks through, and is left out of every screenshot the step takes. Defaults to true on the console and false in a remote session. Set false to show none."
+        },
+        "refuse": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 },
+          "description": "Words the step never presses an element named with, such as Save, to keep a run from pressing the buttons that save or send. It limits presses only, and only where the host reads elements, since a click on what it cannot read goes on: the step still types into fields and sends other keys. A click on such an element, by the model or a replay, is refused, as is Enter while one is in the window in front. A Latin word matches a whole word, ignoring case and character width; any other word matches wherever a name holds it."
+        },
+        "handle": {
+          "type": "array",
+          "description": "Screens that may come up at any point of the step, such as a confirmation an application shows only sometimes. Whenever the step looks at the screen (before it looks for an element, reads a check or a table, compares a replayed screen, or shows the model a screenshot) and before an action without an element, the first handler whose check holds in the front window runs its pinned steps, and the step carries on; a modal drawn over a page, which leaves the elements behind it readable, is cleared before anything reads or presses them. A run that never meets the screen waits nothing for it. One handler runs at most 20 times in a step.",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["when", "recorded"],
+            "properties": {
+              "name": { "type": "string", "minLength": 1, "description": "A name for the screen, shown in the timeline when it is handled." },
+              "when": {
+                "type": "object",
+                "additionalProperties": false,
+                "oneOf": [{ "required": ["text"] }, { "required": ["element"] }, { "required": ["window"] }],
+                "properties": {
+                  "text": { "type": "string", "minLength": 1 },
+                  "element": { "$ref": "#/definitions/computerSelector" },
+                  "window": { "type": "string", "minLength": 1 }
+                },
+                "description": "An exact check without within that finds the screen in the front window: text a visible element shows, an element, or the window title."
+              },
+              "recorded": {
+                "type": "object",
+                "additionalProperties": false,
+                "description": "The pinned steps that clear the screen, keyed by system (windows or macos).",
+                "properties": {
+                  "windows": { "type": "array", "minItems": 1, "items": { "$ref": "#/definitions/computerPinnedStep" } },
+                  "macos": { "type": "array", "minItems": 1, "items": { "$ref": "#/definitions/computerPinnedStep" } }
+                }
+              }
+            }
+          }
         },
         "llm": {
           "$ref": "#/definitions/standardLLMConfig",
@@ -8170,7 +8955,8 @@
             { "required": ["statement"] },
             { "required": ["text"] },
             { "required": ["element"] },
-            { "required": ["window"] }
+            { "required": ["window"] },
+            { "required": ["value"] }
           ],
           "properties": {
             "statement": {
@@ -8192,12 +8978,24 @@
               "minLength": 1,
               "description": "Holds when the title of the window in front contains this text; * matches any run of characters. Read without a model."
             },
+            "value": {
+              "type": "string",
+              "description": "Data the step was given, such as ${params.NAME} or a %name% variable, compared with equals or not_equals. Decided at once, without the screen or a model, so a when on a value runs an operation only for the runs whose data asks for it, such as {value: \"${params.SECOND_CONTACT}\", not_equals: \"\"}. An empty value is allowed. Compared as names are: full- and half-width forms and runs of spaces are the same."
+            },
+            "equals": {
+              "type": "string",
+              "description": "With value: holds when value is this text."
+            },
+            "not_equals": {
+              "type": "string",
+              "description": "With value: holds when value is not this text; \"\" asks whether value is set."
+            },
             "within": {
               "type": "string",
-              "description": "How long to keep looking before deciding, such as 30s. A statement is judged once by default; an exact when reads once, and an exact expect keeps looking until the operation timeout."
+              "description": "How long to keep looking before deciding, such as 30s. A statement is judged once by default; an exact when reads once, and an exact expect keeps looking until the operation timeout. A value takes none."
             }
           },
-          "description": "A statement the model judges, or an exact check that reads the window's elements without a model call, on 64-bit Windows."
+          "description": "A statement the model judges, an exact check that reads the window's elements without a model call (macOS and 64-bit Windows), or a check on the step's data with value and equals or not_equals."
         }
       ]
     },
@@ -8208,15 +9006,26 @@
         { "required": ["click"] },
         { "required": ["double_click"] },
         { "required": ["right_click"] },
+        { "required": ["check"] },
+        { "required": ["uncheck"] },
         { "required": ["type"] },
         { "required": ["key"] },
         { "required": ["scroll"] },
-        { "required": ["wait"] }
+        { "required": ["wait"] },
+        { "required": ["choose"] }
       ],
       "properties": {
         "click": { "$ref": "#/definitions/computerSelector" },
         "double_click": { "$ref": "#/definitions/computerSelector" },
         "right_click": { "$ref": "#/definitions/computerSelector" },
+        "check": {
+          "allOf": [{ "$ref": "#/definitions/computerSelector" }, { "required": ["role"], "properties": { "role": { "enum": ["checkbox"] } } }],
+          "description": "A checkbox to leave checked: clicked only when it is unchecked, then confirmed checked."
+        },
+        "uncheck": {
+          "allOf": [{ "$ref": "#/definitions/computerSelector" }, { "required": ["role"], "properties": { "role": { "enum": ["checkbox"] } } }],
+          "description": "A checkbox to leave unchecked: clicked only when it is checked, then confirmed unchecked."
+        },
         "type": {
           "type": "object",
           "additionalProperties": false,
@@ -8237,15 +9046,28 @@
           }
         },
         "wait": { "type": "string", "minLength": 1, "description": "A time to pause, such as 1s." },
-        "focus": { "$ref": "#/definitions/computerSelector", "description": "With key: the element to focus before pressing the keys." }
+        "focus": { "$ref": "#/definitions/computerSelector", "description": "With key: the element to focus before pressing the keys." },
+        "choose": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["from", "option"],
+          "properties": {
+            "from": { "$ref": "#/definitions/computerSelector", "description": "The combo box or pop-up." },
+            "option": { "type": "string", "minLength": 1, "description": "The option to choose, by its text; %name% placeholders allowed." }
+          },
+          "description": "Set a combo box or pop-up to an option through the control itself: done when it shows the option already, else by opening it and pressing the option, typing the option, or stepping through its list, each checked by what the control then shows."
+        }
       },
       "dependencies": { "focus": ["key"] },
-      "description": "One pinned step of an act: exactly one of click, double_click, right_click (a selector), type (into, text), key (a chord, with an optional focus), scroll (on, dy), or wait."
+      "description": "One pinned step of an act: exactly one of click, double_click, right_click, check, uncheck (a selector), type (into, text), key (a chord, with an optional focus), scroll (on, dy), choose (from, option), or wait."
     },
     "computerPinnedField": {
       "type": "object",
       "additionalProperties": false,
-      "description": "A pinned extract field: a selector for a scalar, or a container and columns for a table.",
+      "description": "A pinned extract field: a selector for a scalar, or a container and columns alone for a table, whose selector keys go inside container.",
+      "if": { "required": ["container"] },
+      "then": { "propertyNames": { "enum": ["container", "columns"] } },
+      "dependencies": { "columns": ["container"] },
       "properties": {
         "role": { "type": "string", "enum": ["button", "text_field", "text", "checkbox", "radio", "combo_box", "list_item", "menu_item", "tab", "link", "cell", "list", "group", "window", "other"] },
         "name": { "type": "string", "minLength": 1 },
@@ -8263,6 +9085,7 @@
           }
         },
         "nth": { "type": "integer", "minimum": 0 },
+        "enabled": { "type": "boolean" },
         "container": { "$ref": "#/definitions/computerSelector" },
         "columns": { "type": "object", "additionalProperties": { "type": "string", "minLength": 1 } }
       }
@@ -8328,9 +9151,13 @@
           "type": "integer",
           "minimum": 0,
           "description": "Which of several equal matches, in reading order, from 0."
+        },
+        "enabled": {
+          "type": "boolean",
+          "description": "Keeps the elements that take input (true) or the ones that do not, such as a grayed-out button (false). As an exact check, {element: {..., enabled: false}} holds while the element is grayed out."
         }
       },
-      "description": "Names an element: role with name, id, or near, narrowed by app, window, in, and nth. More than one match is a miss."
+      "description": "Names an element: role with name, id, or near, narrowed by app, window, in, enabled, and nth. More than one match is a miss."
     },
     "computerOperation": {
       "type": "object",
@@ -8342,6 +9169,7 @@
         { "required": ["expect"] },
         { "required": ["wait"] },
         { "required": ["screenshot"] },
+        { "required": ["outline"] },
         { "required": ["ask"] }
       ],
       "properties": {
@@ -8451,8 +9279,13 @@
         },
         "screenshot": {
           "type": "string",
-          "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$",
+          "pattern": "^[\\p{L}\\p{N}][\\p{L}\\p{M}\\p{N}._-]*$",
           "description": "Save a screenshot with this name as a run artifact."
+        },
+        "outline": {
+          "type": "string",
+          "pattern": "^[A-Za-z][A-Za-z0-9_]*$",
+          "description": "Read the front window's elements (role, name, label, value, id, and whether each is disabled) with no model and no screenshot, and publish them as text under this output name."
         },
         "ask": {
           "type": "object",
@@ -8489,7 +9322,7 @@
     },
     "templateRenderActionConfig": {
       "type": "object",
-      "additionalProperties": true,
+      "additionalProperties": false,
       "oneOf": [
         {
           "required": ["template"],
@@ -8510,6 +9343,14 @@
           "type": "string",
           "pattern": "^\\$\\{(?:consts\\.[A-Za-z][A-Za-z0-9_]*|params\\.[A-Za-z][A-Za-z0-9_]*|env\\.[A-Za-z_][A-Za-z0-9_]*|steps\\.[A-Za-z][A-Za-z0-9_]*\\.outputs\\.[A-Za-z_][A-Za-z0-9_]*|foreach\\.[A-Za-z][A-Za-z0-9_]*(?:\\.[A-Za-z][A-Za-z0-9_]*)?|context\\.(?:dag\\.name|run\\.(?:id|status|scheduled_at|root_name|root_id)|attempt\\.(?:id|started_at)|step\\.(?:id|name)|trigger\\.(?:type|actor)|paths\\.(?:log_file|work_dir|artifacts_dir|step_stdout_file|step_stderr_file|step_output_file)|profile\\.(?:name|resolved_at)|pushback\\.(?:iteration|previous_stdout_file)))\\}$",
           "description": "One complete scoped Dagu value reference resolved once to template text at runtime."
+        },
+        "data": {
+          "type": "object",
+          "description": "Template data variables accessible as {{ .key }} in the template."
+        },
+        "output": {
+          "type": "string",
+          "description": "File path to write the rendered output to. If empty, output is written to stdout."
         }
       },
       "description": "Configuration for action: template.render."
@@ -8542,7 +9383,7 @@
             { "type": "array", "items": { "type": "integer", "minimum": 1 }, "minItems": 1 },
             { "type": "string" }
           ],
-          "description": "true (default) takes the first row of the range as column names, false names columns A, B, C, a row number takes that sheet row, and a list such as [3, 4] joins two header rows with a space."
+          "description": "true (default) takes the first row of the range as column names, false names columns A, B, C, a row number takes that sheet row, and a list such as [3, 4] joins two header rows with a space. For append and write with mode: append, true matches each field to the header row by name and false appends rows by position with no header row."
         },
         "columns": {
           "oneOf": [
@@ -8629,6 +9470,11 @@
           "enum": ["table", "none"],
           "description": "How a new sheet looks: table (default) has a bold frozen header, fitted widths, and number formats by column; none writes bare cells."
         },
+        "formats": {
+          "type": "object",
+          "additionalProperties": { "type": "string", "pattern": "\\S" },
+          "description": "xlsx.write and xlsx.append: an explicit number format per column, such as {Total: \"#,##0\", Rate: \"0.0%\"}. It applies to every cell written to the column, on a new sheet or below existing rows, and wins over the format the column's values or the cell above would give."
+        },
         "atomic": {
           "oneOf": [{ "type": "boolean" }, { "type": "string" }],
           "description": "Save through a temporary file renamed over the workbook. Defaults to true."
@@ -8646,6 +9492,11 @@
           "minLength": 1,
           "description": "Column that identifies a row for xlsx.update_rows, or _row to address rows by the _row each row carries. A key column that is no longer in the header row fails the step before any cell changes."
         },
+        "key_field": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Input field carrying the worksheet key for xlsx.update_rows; defaults to key. Not valid with key: _row."
+        },
         "set": {
           "type": "object",
           "additionalProperties": {
@@ -8662,7 +9513,7 @@
               }
             ]
           },
-          "description": "Columns to write for xlsx.update_rows: {Status: status} takes the status field of each row, {Reviewed: {value: yes}} writes one literal to every row; a literal that is text in the canonical form of a number is written as a number unless type: string pins it. Omitted: every field other than the key and _row goes to the column of the same name. A column missing from the header is added at the right."
+          "description": "Columns to write for xlsx.update_rows: {Status: status} takes the status field of each row, {Reviewed: {value: yes}} writes one literal to every row; a literal that is text in the canonical form of a number is written as a number unless type: string pins it. Omitted: every field other than the key, key_field, and _row goes to the column of the same name. A column missing from the header is added at the right."
         },
         "missing": {
           "type": "string",
@@ -8675,7 +9526,7 @@
         },
         "required": {
           "oneOf": [{ "type": "array", "items": { "type": "string", "minLength": 1 } , "minItems": 1 }, { "type": "string" }],
-          "description": "xlsx.validate: columns the header row must have."
+          "description": "xlsx.validate: columns the header row must have, such as [Invoice No, Amount]."
         },
         "not_blank": {
           "oneOf": [{ "type": "array", "items": { "type": "string", "minLength": 1 } , "minItems": 1 }, { "type": "string" }],
@@ -8735,7 +9586,7 @@
         "output": {
           "type": "string",
           "minLength": 1,
-          "description": "xlsx.write_cells, xlsx.update_rows, and xlsx.append: workbook to write the result to, leaving path as it was. xlsx.convert: the csv, json, or jsonl file to write."
+          "description": "xlsx.write_cells, xlsx.update_rows, and xlsx.append: a different workbook to write the result to, leaving path as it was, so a template can be filled many times. xlsx.convert: the csv, json, or jsonl file to write."
         },
         "operation": {
           "type": "string",
@@ -8757,9 +9608,8 @@
           "description": "xlsx.sheet: 1-based position of the sheet add or copy creates; by default an added sheet goes last and a copy right after its source."
         },
         "encoding": {
-          "type": "string",
-          "enum": ["utf-8", "utf-8-bom", "shift_jis", "cp932", "windows-31j", "sjis", "ms932"],
-          "description": "Encoding of a csv file: the input of xlsx.write and xlsx.append, or the output of xlsx.convert. utf-8 (default), utf-8-bom, or shift_jis (also cp932)."
+          "enum": ["utf-8", "utf-8-bom", "shift_jis", "cp932", "windows-31j", "sjis", "ms932", "", null],
+          "description": "Encoding of a csv file: the input of xlsx.write and xlsx.append, or the output of xlsx.convert. utf-8, utf-8-bom, or shift_jis (also cp932, windows-31j). An input without encoding is detected: UTF-8, or else Shift_JIS; convert writes utf-8-bom by default so Excel opens it as UTF-8."
         },
         "delimiter": {
           "type": "string",
@@ -8770,7 +9620,7 @@
         "instruction": {
           "type": "string",
           "minLength": 1,
-          "description": "xlsx.extract: what to find on the sheet, in plain words. A model answers with the cell that holds each schema property; the step reads the values from those cells. Required."
+          "description": "xlsx.extract: what to find on the sheet, such as 'A supplier quote; find the quote number, delivery date, and total'. Sent to the model with the sheet's cells; must not contain a secret. Required."
         },
         "schema": {
           "oneOf": [
@@ -8784,21 +9634,21 @@
             },
             { "type": "string" }
           ],
-          "description": "xlsx.extract: a JSON Schema with type: object whose top-level properties name the fields to find; each becomes a step output holding the typed value of the cell the model named. A property type of number, integer, boolean, or string (with format date or date-time) pins how its cell is read. A string is a value reference resolved to the schema at run time. Required."
+          "description": "xlsx.extract: a JSON Schema with type: object whose properties name the fields to find. Each property becomes an output holding the typed value of the cell the model names; a property's type (string, number, integer, boolean; string with format date or date-time) pins how the cell is read. A string is a value reference resolved at run time. Required."
         },
         "send_values": {
           "oneOf": [{ "type": "boolean" }, { "type": "string" }],
           "default": true,
-          "description": "xlsx.extract: send the text of every listed cell to the model (default). false lists non-text cells by their kind only, so amounts and dates stay on the host."
+          "description": "xlsx.extract: list every cell's text for the model (default). false lists non-text cells by kind only, so amounts and dates stay on the host."
         },
         "cache": {
           "oneOf": [{ "type": "boolean" }, { "type": "string" }],
           "default": true,
-          "description": "xlsx.extract: keep the cells the model named, by sheet layout, so a later run of the same layout reads them without a model call."
+          "description": "xlsx.extract: keep the cells the model named by sheet layout, so a repeated layout needs no model call (default true)."
         },
         "llm": {
           "$ref": "#/definitions/standardLLMConfig",
-          "description": "xlsx.extract: model for this step. Replaces the DAG-level llm block entirely."
+          "description": "xlsx.extract: the model to ask, replacing the DAG-level llm block; the same fields as that block."
         }
       },
       "required": ["path"],
@@ -8922,7 +9772,7 @@
         },
         "username": {
           "type": "string",
-          "description": "HTTPS username when using password authentication."
+          "description": "Username for HTTPS password authentication, or the SSH user for ssh_key_path. The SSH user defaults to the user in the repository URL, then git."
         },
         "password": {
           "type": "string",
@@ -9101,6 +9951,10 @@
         "request_timeout": {
           "type": "string",
           "description": "Per-request timeout for wait.http. Defaults to 10s."
+        },
+        "skip_tls_verify": {
+          "type": "boolean",
+          "description": "Accept any server certificate for wait.http, such as a self-signed one. Defaults to false."
         }
       },
       "description": "Configuration for wait actions."

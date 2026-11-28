@@ -39,6 +39,11 @@
       "description": "Enable automatic update checks for web UI notifications. Manual 'dagu upgrade' checks are unaffected.",
       "default": true
     },
+    "allow_web_upgrade": {
+      "type": "boolean",
+      "description": "Let administrators upgrade Dagu to the latest release from the web UI. Offered only for a binary install run by the service the installer set up, which restarts Dagu after the upgrade.",
+      "default": false
+    },
     "tls": {
       "$ref": "#/definitions/TLSDef"
     },
@@ -76,7 +81,7 @@
     },
     "tz": {
       "type": "string",
-      "description": "Timezone for scheduling and display (e.g., 'America/New_York')."
+      "description": "Timezone for scheduling and display, also exported to workflow steps as TZ (e.g., 'America/New_York')."
     },
     "env_passthrough": {
       "type": "array",
@@ -272,7 +277,7 @@
         },
         "trusted_proxies": {
           "type": "array",
-          "description": "Proxy addresses and CIDR ranges permitted to supply forwarded client IP headers.",
+          "description": "Proxy addresses and CIDR ranges permitted to supply forwarded client IP headers and proxy authentication identity headers. Empty limits proxy authentication to loopback peers.",
           "uniqueItems": true,
           "items": {
             "type": "string",
@@ -336,6 +341,11 @@
         "password": {
           "type": "string",
           "description": "Basic auth password."
+        },
+        "password_file": {
+          "type": "string",
+          "minLength": 1,
+          "description": "File holding the basic auth password. Do not set it with password."
         }
       }
     },
@@ -351,6 +361,11 @@
         "client_secret": {
           "type": "string",
           "description": "OAuth client secret."
+        },
+        "client_secret_file": {
+          "type": "string",
+          "minLength": 1,
+          "description": "File holding the OAuth client secret. Do not set it with client_secret."
         },
         "client_url": {
           "type": "string",
@@ -701,6 +716,29 @@
       "properties": {
         "token": {
           "$ref": "#/definitions/TokenConfigDef"
+        },
+        "initial_admin": {
+          "$ref": "#/definitions/InitialAdminDef"
+        }
+      }
+    },
+    "InitialAdminDef": {
+      "type": "object",
+      "description": "Admin user created on first start when no user exists.",
+      "additionalProperties": false,
+      "properties": {
+        "username": {
+          "type": "string",
+          "description": "Username of the initial admin."
+        },
+        "password": {
+          "type": "string",
+          "description": "Password of the initial admin."
+        },
+        "password_file": {
+          "type": "string",
+          "minLength": 1,
+          "description": "File holding the password of the initial admin. Do not set it with password."
         }
       }
     },
@@ -712,6 +750,11 @@
         "secret": {
           "type": "string",
           "description": "JWT signing secret."
+        },
+        "secret_file": {
+          "type": "string",
+          "minLength": 1,
+          "description": "File holding the JWT signing secret. Do not set it with secret."
         },
         "ttl": {
           "type": "string",
@@ -783,6 +826,10 @@
           "type": "string",
           "description": "Path to the base configuration file."
         },
+        "calendars_dir": {
+          "type": "string",
+          "description": "Directory of the business calendar files that schedules name."
+        },
         "dag_runs_dir": {
           "type": "string",
           "description": "Directory for DAG run history storage."
@@ -835,6 +882,13 @@
           "type": "boolean",
           "description": "Include file symlinks in recursive DAG discovery and allow file symlinks whose targets are outside the configured DAG directory.",
           "default": false
+        },
+        "skip_directories": {
+          "type": "array",
+          "description": "Names of directories directly under the DAG directory that recursive discovery skips. Their DAGs are not listed, scheduled, or watched, but stay loadable by path.",
+          "items": {
+            "type": "string"
+          }
         }
       }
     },
@@ -932,6 +986,11 @@
           "type": "string",
           "description": "Default Vault token."
         },
+        "token_file": {
+          "type": "string",
+          "minLength": 1,
+          "description": "File holding the default Vault token. Do not set it with token."
+        },
         "ca_cert": {
           "type": "string",
           "description": "CA certificate file for verifying a custom Vault TLS endpoint."
@@ -1026,13 +1085,21 @@
           "type": "string",
           "description": "Path to the client CA certificate file."
         },
+        "ca_cert_file": {
+          "type": "string",
+          "description": "Path to the peer CA certificate. On a coordinator, the CA that signs peer certificates, with ca_key_file. On other processes, the CA that signs coordinator certificates. Cannot be combined with cert_file, key_file, or client_ca_file."
+        },
+        "ca_key_file": {
+          "type": "string",
+          "description": "Path to the private key of ca_cert_file. Only a coordinator reads it."
+        },
         "skip_tls_verify": {
           "type": "boolean",
           "description": "Skip TLS certificate verification."
         },
         "insecure": {
           "type": "boolean",
-          "description": "Use h2c (HTTP/2 cleartext) instead of TLS."
+          "description": "For calls to a coordinator: true uses h2c (HTTP/2 cleartext). false uses TLS only. Unset uses built-in TLS when the coordinator's CA is known, such as from ca_cert_file, and h2c otherwise; when a network path does not pass TLS, unset uses h2c to that address for 10 minutes, and false never does."
         },
         "max_retries": {
           "type": "integer",
@@ -1041,6 +1108,10 @@
         "retry_interval": {
           "type": "string",
           "description": "Interval between connection retries. Default: '1s'."
+        },
+        "token": {
+          "type": "string",
+          "description": "Shared token that peers send to the coordinator. When empty, peers use the token the coordinator generates in the data directory."
         }
       }
     },
@@ -1074,9 +1145,19 @@
           "type": "string",
           "description": "Basic auth password for this remote node."
         },
+        "basic_auth_password_file": {
+          "type": "string",
+          "minLength": 1,
+          "description": "File holding the basic auth password for this remote node. Do not set it with basic_auth_password."
+        },
         "auth_token": {
           "type": "string",
           "description": "Auth token for this remote node."
+        },
+        "auth_token_file": {
+          "type": "string",
+          "minLength": 1,
+          "description": "File holding the auth token for this remote node. Do not set it with auth_token."
         },
         "skip_tls_verify": {
           "type": "boolean",
@@ -1116,6 +1197,14 @@
         "worker_wait_timeout": {
           "type": "string",
           "description": "How long a dispatch with no healthy worker matching its selector is held, as a queued run, for such a worker to register before the run fails. Default: '2m'. Set to '0' to refuse the dispatch at once."
+        },
+        "require_token": {
+          "type": "boolean",
+          "description": "Reject calls that do not carry the peer token. When false, such calls are accepted with a warning. Default: false."
+        },
+        "require_tls": {
+          "type": "boolean",
+          "description": "Refuse calls over plaintext h2c, except health checks, on a coordinator that serves built-in TLS. It has no effect with peer.cert_file and peer.key_file, which serve TLS only. Default: false."
         }
       }
     },
@@ -1147,9 +1236,28 @@
           "description": "Keep Chromium's sandbox on for every browser started on this host. Set to false only where the sandbox cannot start; pages are then isolated from the host only by the operating system user.",
           "default": true
         },
+        "max_open": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "The most browsers open at once on this host, counting browser steps and browser sessions. A browser past it waits for one to close. 0 sets no limit.",
+          "default": 0
+        },
+        "slots_dir": {
+          "type": "string",
+          "description": "Where browsers are counted toward max_open. Every Dagu process counting in the same directory shares the limit, whatever its data directory. Defaults to dagu/browser-slots in the user's cache directory, which every Dagu process the user runs on the host shares."
+        },
         "guard_client_certificates": {
           "type": "boolean",
           "description": "Send a browser's other HTTPS requests through the certificate proxy too, so the browser never asks the operating system for a client certificate; a site that asks for one gets none and the step says so. Defaults to on whenever the browser presents client certificates."
+        },
+        "write_gate": {
+          "type": "string",
+          "enum": ["off", "record", "ask", "rehearse"],
+          "description": "The least strict write gate mode every browser on this host runs in; a step or a browser session can only ask for a stricter one. rehearse blocks the writes a page sends (any request but GET, HEAD, or OPTIONS), except sign-ins browser.write_policy lists and, in a browser session, writes made while a person holds the browser, and reports what it would have sent; a step stops at the first blocked write of the work and ends partially succeeded. record sends only the writes approved commit points name (dagu browser writes approve) and blocks the others. ask does the same and has a step wait for a person before each commit operation. off, the default, runs no gate."
+        },
+        "write_policy": {
+          "type": "string",
+          "description": "Path to the write gate policy browser steps follow: sign_in rules (host, path, and optionally the secret the request must carry) whose writes are sent, writes rules that declare reads that save and name the hosts on another site than the page's that the work writes to, and noise_hosts whose writes do not count. A write a page sends without loading a document to a site other than the open pages' does not count either, unless a rule names its host."
         },
         "trusted_cas": {
           "type": "array",
@@ -1243,17 +1351,29 @@
           "oneOf": [
             {
               "type": "string",
-              "description": "Comma-separated key=value pairs (e.g., 'env=prod,region=us')."
+              "description": "Comma-separated key=value entries (e.g., 'env=prod,region=us'). An entry without '=' is a label with no value."
+            },
+            {
+              "type": "array",
+              "items": {
+                "type": "string"
+              },
+              "description": "List of key=value entries (e.g., ['env=prod', 'region=us']). An entry without '=' is a label with no value."
             },
             {
               "type": "object",
-              "description": "Key-value map of worker labels.",
+              "description": "Key-value map of worker labels. Numbers and booleans become text, and an empty or null value is a label with no value.",
               "additionalProperties": {
-                "type": "string"
+                "oneOf": [
+                  { "type": "string" },
+                  { "type": "number" },
+                  { "type": "boolean" },
+                  { "type": "null" }
+                ]
               }
             }
           ],
-          "description": "Worker labels for selective execution. Accepts a comma-separated string or an object."
+          "description": "Worker labels for selective execution. Accepts a comma-separated string, a list, or an object. Labels follow the DAG label rules: keys and values are lowercased, and a worker with an invalid label does not start. worker_selector matches them without case."
         },
         "coordinators": {
           "oneOf": [
@@ -1318,6 +1438,10 @@
           "type": "string",
           "description": "Interval between lock retry attempts. Default: '5s'."
         },
+        "failover_recovery_window": {
+          "type": "string",
+          "description": "How far back a scheduler that takes over from a failed one replays missed schedule slots. Requires queues. '0s' disables it. Default: '2m'."
+        },
         "zombie_detection_interval": {
           "type": "string",
           "description": "Interval for detecting zombie processes. Default: '45s'. Set to '0' to disable."
@@ -1329,6 +1453,11 @@
         "failure_threshold": {
           "type": "integer",
           "description": "Consecutive stale checks before declaring a zombie. Default: 3.",
+          "minimum": 1
+        },
+        "backfill_max_slots": {
+          "type": "integer",
+          "description": "Most slots one backfill may cover; a larger backfill is rejected. Default: 10000.",
           "minimum": 1
         },
         "heartbeat_interval": {
@@ -1373,6 +1502,10 @@
           "type": "boolean",
           "description": "Forward shutdown signals (SIGINT, SIGTERM) received by a supervising process to the process groups of running DAG-run subprocesses it launched. Default: false.",
           "default": false
+        },
+        "drain_timeout": {
+          "type": "string",
+          "description": "How long a process stopping on SIGINT or SIGTERM waits for the DAG runs it started to finish, starting no new ones. Afterwards start-all, scheduler, and server signal the runs left with enable_propagation and otherwise leave them running; a worker always signals its runs, then waits worker.shutdown_timeout for them. Default: '0', no wait. Set the supervisor's stop timeout above this value (docker stop defaults to 10s, Kubernetes terminationGracePeriodSeconds to 30s)."
         }
       }
     },
@@ -1571,6 +1704,11 @@
           "type": "string",
           "description": "Git access token."
         },
+        "token_file": {
+          "type": "string",
+          "minLength": 1,
+          "description": "File holding the Git access token. Do not set it with token."
+        },
         "ssh_key_path": {
           "type": "string",
           "description": "Path to SSH private key file."
@@ -1578,6 +1716,11 @@
         "ssh_passphrase": {
           "type": "string",
           "description": "Passphrase for the SSH key."
+        },
+        "ssh_passphrase_file": {
+          "type": "string",
+          "minLength": 1,
+          "description": "File holding the passphrase for the SSH key. Do not set it with ssh_passphrase."
         }
       }
     },

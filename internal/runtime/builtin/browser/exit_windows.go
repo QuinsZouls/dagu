@@ -6,9 +6,14 @@
 package browser
 
 import (
+	"cmp"
 	"context"
 	"fmt"
+	"path/filepath"
+	"regexp"
+	"runtime"
 	"slices"
+	"strings"
 	"time"
 	"unsafe"
 
@@ -21,9 +26,11 @@ const (
 	// helperExitGrace is how long the browser's helpers get to leave on their
 	// own after the browser has gone before they are ended.
 	helperExitGrace = 2 * time.Second
-	// helperExitTimeout bounds the wait for the browser and its helpers after
-	// the runtime has closed the browser.
+	// helperExitTimeout bounds the wait for the helpers after the browser has
+	// gone.
 	helperExitTimeout = 10 * time.Second
+	// exitSettle is how long a process that was ended gets to be gone.
+	exitSettle = time.Second
 	// treeProcessAccess is the access the tree needs to a process: to read
 	// its parent and start time, to wait for its exit, and to end it.
 	treeProcessAccess = windows.PROCESS_QUERY_LIMITED_INFORMATION | windows.PROCESS_TERMINATE | windows.SYNCHRONIZE
@@ -37,6 +44,9 @@ const (
 // the same process until it is ended or released.
 type browserProcessTree struct {
 	members []treeProcess
+	// browserExit is how long the browser gets to exit on its own once the
+	// runtime has closed it.
+	browserExit time.Duration
 }
 
 // treeProcess is one process held by the tree.
@@ -51,14 +61,12 @@ type treeProcess struct {
 // nothing can be tracked: a browser whose start time is unknown, because its
 // ID cannot be told from a reused one, or an ID that a later process has
 // taken. When the browser has already exited, the helpers it left behind are
-// still recorded: those started under its ID after it did. The browser itself
-// is waited for but never ended here, so a browser still writing its profile
-// after the runtime returns finishes on its own.
+// still recorded: those started under its ID after it did.
 func recordBrowserProcessTree(pid int, startedAt int64) *browserProcessTree {
 	if startedAt <= 0 {
 		return nil
 	}
-	tree := &browserProcessTree{}
+	tree := &browserProcessTree{browserExit: browserExitTimeout}
 	if handle, ok := openProcess(pid); ok {
 		actual, known := procutil.HandleStartTime(handle)
 		if !known || actual != startedAt {
@@ -160,6 +168,58 @@ func (t *browserProcessTree) running() []int {
 	return running
 }
 
+// describeRunning names each recorded process that has not exited by its ID,
+// program, and for a Chrome helper its type, as in "2712 (chrome.exe
+// gpu-process)", so a process that outlives the close can be told apart.
+func (t *browserProcessTree) describeRunning() string {
+	var running []treeProcess
+	for _, member := range t.members {
+		if procutil.HandleIsAlive(member.handle) {
+			running = append(running, member)
+		}
+	}
+	slices.SortFunc(running, func(a, b treeProcess) int { return cmp.Compare(a.pid, b.pid) })
+	names := make([]string, 0, len(running))
+	for _, member := range running {
+		names = append(names, fmt.Sprintf("%d (%s)", member.pid, processKind(member.handle)))
+	}
+	return strings.Join(names, ", ")
+}
+
+// helperType is the --type= switch Chrome starts each helper with, such as
+// renderer, gpu-process, or crashpad-handler.
+var helperType = regexp.MustCompile(`--type=(\S+)`)
+
+// processKind is the program of the process behind handle and, when its
+// command line gives one, its helper type.
+func processKind(handle windows.Handle) string {
+	program := "unknown program"
+	path := make([]uint16, windows.MAX_LONG_PATH)
+	size := uint32(len(path))
+	if windows.QueryFullProcessImageName(handle, 0, &path[0], &size) == nil {
+		program = filepath.Base(windows.UTF16ToString(path[:size]))
+	}
+	if m := helperType.FindStringSubmatch(commandLine(handle)); m != nil {
+		return program + " " + m[1]
+	}
+	return program
+}
+
+// commandLine is the command line the process behind handle was started
+// with, or empty when it cannot be read.
+func commandLine(handle windows.Handle) string {
+	// The result is a UNICODE_STRING followed by the text it points to, which
+	// is at most 32767 UTF-16 units; a []uint64 keeps it aligned.
+	buf := make([]uint64, (1<<16+64)/8)
+	var size uint32
+	if err := windows.NtQueryInformationProcess(handle, windows.ProcessCommandLineInformation, unsafe.Pointer(&buf[0]), uint32(len(buf)*8), &size); err != nil {
+		return ""
+	}
+	text := (*windows.NTUnicodeString)(unsafe.Pointer(&buf[0])).String()
+	runtime.KeepAlive(buf)
+	return text
+}
+
 func (t *browserProcessTree) browserRunning() bool {
 	for _, member := range t.members {
 		if member.browser && procutil.HandleIsAlive(member.handle) {
@@ -170,41 +230,51 @@ func (t *browserProcessTree) browserRunning() bool {
 }
 
 // awaitExit waits for the recorded processes to exit after the runtime has
-// closed the browser. The runtime ends the tree it finds at that moment, so
-// a helper whose parent exited first can be left behind; helpers still
-// running helperExitGrace after the browser has gone are ended here.
+// closed the browser. A launched browser's tree is ended by the runtime, but
+// a reattached one is only asked to close, so the browser gets browserExit
+// to finish writing its profile and is ended after that, or sooner when ctx
+// would end before its helpers could follow it. The runtime ends the tree it
+// finds when it closes, so a helper whose parent exited first can be left
+// behind; helpers still running helperExitGrace after the browser has gone
+// are ended here.
 func (t *browserProcessTree) awaitExit(ctx context.Context) error {
 	ticker := time.NewTicker(exitPollInterval)
 	defer ticker.Stop()
-	grace := time.After(helperExitGrace)
-	timeout := time.After(helperExitTimeout)
-	graceOver, helpersEnded := false, false
+	wait := t.browserExit
+	if deadline, ok := ctx.Deadline(); ok {
+		wait = min(wait, time.Until(deadline)-helperExitGrace-exitSettle)
+	}
+	browserDeadline := time.After(wait)
+	// The helpers' grace and bound start once the browser has gone.
+	var grace, timeout <-chan time.Time
 	for {
 		if t.exited() {
 			return nil
 		}
-		if graceOver && !helpersEnded && !t.browserRunning() {
-			t.endHelpers()
-			helpersEnded = true
+		if timeout == nil && !t.browserRunning() {
+			grace, timeout = time.After(helperExitGrace), time.After(helperExitTimeout)
 		}
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
+		case <-browserDeadline:
+			t.end(true)
+			browserDeadline = nil
 		case <-grace:
-			graceOver = true
+			t.end(false)
 			grace = nil
 		case <-timeout:
-			return fmt.Errorf("browser processes still running: %v", t.running())
+			return fmt.Errorf("browser processes still running: %s", t.describeRunning())
 		case <-ticker.C:
 		}
 	}
 }
 
-// endHelpers ends every recorded helper that is still running, through the
-// handle that has held it since it was recorded.
-func (t *browserProcessTree) endHelpers() {
+// end ends the recorded browser, or else every recorded helper, that is
+// still running, through the handle that has held it since it was recorded.
+func (t *browserProcessTree) end(browser bool) {
 	for _, member := range t.members {
-		if !member.browser && procutil.HandleIsAlive(member.handle) {
+		if member.browser == browser && procutil.HandleIsAlive(member.handle) {
 			_ = windows.TerminateProcess(member.handle, 1)
 		}
 	}

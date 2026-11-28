@@ -8,8 +8,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -35,6 +37,10 @@ const (
 	readTargetWikiPage   = "wiki_page"
 	readTargetWikiSearch = "wiki_search"
 	readTargetWorkbook   = "workbook"
+
+	readTargetNodes       = "nodes"
+	readTargetNode        = "node"
+	readTargetInventories = "inventories"
 
 	legacyReadTargetDocs      = "docs"
 	legacyReadTargetDoc       = "doc"
@@ -79,8 +85,8 @@ const (
 )
 
 type readInput struct {
-	Target       string `json:"target" jsonschema:"Read target: dags, dag, dag_spec, dag_profile, dag_search, wiki, wiki_page, wiki_search, workbook, runs, run, run_logs, step_log, foreach_items, foreach_item, or reference."`
-	Name         string `json:"name,omitempty" jsonschema:"DAG name for dag, dag_spec, dag_profile, run, run_logs, and step_log targets."`
+	Target       string `json:"target" jsonschema:"Read target: dags, dag, dag_spec, dag_profile, dag_search, wiki, wiki_page, wiki_search, workbook, runs, run, run_logs, step_log, foreach_items, foreach_item, nodes, node, inventories, or reference."`
+	Name         string `json:"name,omitempty" jsonschema:"DAG name for dag, dag_spec, dag_profile, run, run_logs, and step_log targets, or node name for the node target."`
 	DAGRunID     string `json:"dagRunId,omitempty" jsonschema:"DAG-run ID for run, run_logs, and step_log targets. The value latest is accepted where Dagu accepts it."`
 	SubRunID     string `json:"subRunId,omitempty" jsonschema:"Child DAG-run ID for run and step_log targets, addressed under the root run identified by name and dagRunId."`
 	StepName     string `json:"stepName,omitempty" jsonschema:"Step name for the step_log, foreach_items, and foreach_item targets."`
@@ -103,12 +109,12 @@ func readToolInputSchema() json.RawMessage {
 		"properties": {
 			"target": {
 				"type": "string",
-				"enum": ["references", "reference", "dags", "dag", "dag_spec", "dag_profile", "dag_search", "wiki", "wiki_page", "wiki_search", "workbook", "runs", "run", "run_logs", "step_log", "foreach_items", "foreach_item"],
+				"enum": ["references", "reference", "dags", "dag", "dag_spec", "dag_profile", "dag_search", "wiki", "wiki_page", "wiki_search", "workbook", "runs", "run", "run_logs", "step_log", "foreach_items", "foreach_item", "nodes", "node", "inventories"],
 				"description": "Read target."
 			},
 			"name": {
 				"type": "string",
-				"description": "DAG name or reference topic name."
+				"description": "DAG name, node name for the node target, or reference topic name."
 			},
 			"dagRunId": {
 				"type": "string",
@@ -132,7 +138,7 @@ func readToolInputSchema() json.RawMessage {
 			},
 			"query": {
 				"type": "string",
-				"description": "URL query string without a leading question mark. Allowed for dags, wiki, runs, run_logs (tail), step_log (tail, head, offset, limit, stream), and foreach_items (parent, status, page, perPage)."
+				"description": "URL query string without a leading question mark. Allowed for dags, wiki, runs, run_logs (tail), step_log (tail, head, offset, limit, stream), foreach_items (parent, status, page, perPage), and nodes (labels, inventory, name, page, perPage)."
 			},
 			"workspace": {
 				"type": "string",
@@ -277,7 +283,13 @@ func (svc *Service) readToolImpl(ctx context.Context, input readInput) (*mcpsdk.
 			data, err = svc.searchWikiPages(ctx, input.Workspace, input.Search, input.Prefix, input.Cursor, input.Limit)
 		}
 	case readTargetWorkbook:
-		data, err = readWorkbook(ctx, input)
+		// A workbook can be any file the server can read, so describing one
+		// takes the trust of DAG authoring.
+		if err = svc.requireAPI(); err == nil {
+			if err = svc.api.RequireDAGAuthoring(ctx); err == nil {
+				data, err = readWorkbook(ctx, input)
+			}
+		}
 	case readTargetRuns:
 		if err = svc.requireAPI(); err == nil {
 			var raw any
@@ -288,15 +300,20 @@ func (svc *Service) readToolImpl(ctx context.Context, input readInput) (*mcpsdk.
 		}
 	case readTargetRun:
 		if err = svc.requireAPI(); err == nil {
-			var raw any
+			var result frontendapi.DAGRunDetailsWithOutputs
 			addr := runAddress{name: input.Name, dagRunID: input.DAGRunID, subRunID: input.SubRunID}
-			if input.SubRunID != "" {
-				raw, err = svc.api.GetSubDAGRunDetailsData(ctx, input.Name+"/"+input.DAGRunID+"/"+input.SubRunID)
-			} else {
-				raw, err = svc.api.GetDAGRunDetailsData(ctx, input.Name+"/"+input.DAGRunID)
-			}
+			result, err = svc.api.GetDAGRunDetailsWithOutputsData(ctx, input.Name, input.DAGRunID, input.SubRunID)
 			if err == nil {
-				data, err = normalizeRunDetails(raw, addr)
+				var run daguapi.DAGRunDetails
+				var details map[string]any
+				run, err = dagRunDetailsFromResponse(result.Details)
+				if err == nil {
+					details, err = normalizeRunDetails(result.Details, addr)
+				}
+				if err == nil {
+					maps.Copy(details, runOutputFields(result, run))
+					data = details
+				}
 			}
 		}
 	case readTargetRunLogs:
@@ -343,6 +360,18 @@ func (svc *Service) readToolImpl(ctx context.Context, input readInput) (*mcpsdk.
 					stepLogReadOptions(input.Query),
 				)
 			}
+		}
+	case readTargetNodes:
+		if err = svc.requireAPI(); err == nil {
+			data, err = svc.listNodes(ctx, input.Query)
+		}
+	case readTargetNode:
+		if err = svc.requireAPI(); err == nil {
+			data, err = svc.getNode(ctx, input.Name)
+		}
+	case readTargetInventories:
+		if err = svc.requireAPI(); err == nil {
+			data, err = svc.listInventories(ctx)
 		}
 	default:
 		return nil, nil, unsupportedReadTargetError(input.Target)
@@ -1052,6 +1081,36 @@ func validateTargetReadInput(input *readInput) *readToolError {
 			return err
 		}
 		input.URI = uriWithQuery(addr.foreachItemsURI(input.StepName), input.Query)
+	case readTargetNodes:
+		if input.Name != "" {
+			return invalidTargetField(input.Target, readFieldName)
+		}
+		if input.DAGRunID != "" {
+			return invalidTargetField(input.Target, readFieldDAGRunID)
+		}
+		if err := validateReadQuery(input.Target, input.Query, false, ""); err != nil {
+			return err
+		}
+	case readTargetNode:
+		if input.Name == "" {
+			return missingTargetField(input.Target, readFieldName)
+		}
+		if input.DAGRunID != "" {
+			return invalidTargetField(input.Target, readFieldDAGRunID)
+		}
+		if input.Query != "" {
+			return invalidTargetField(input.Target, readFieldQuery)
+		}
+	case readTargetInventories:
+		if input.Name != "" {
+			return invalidTargetField(input.Target, readFieldName)
+		}
+		if input.DAGRunID != "" {
+			return invalidTargetField(input.Target, readFieldDAGRunID)
+		}
+		if input.Query != "" {
+			return invalidTargetField(input.Target, readFieldQuery)
+		}
 	default:
 		return unsupportedReadTargetError(input.Target)
 	}
@@ -1135,6 +1194,11 @@ func isAllowedReadQueryParam(target, key string) bool {
 		case "parent", "status", "page", "perPage":
 			return true
 		}
+	case readTargetNodes:
+		switch key {
+		case "labels", "inventory", "name", "page", "perPage":
+			return true
+		}
 	}
 	return false
 }
@@ -1203,6 +1267,17 @@ func validReadQueryValue(target, key, value string) bool {
 		}
 	case readTargetForeachItems:
 		return validForeachItemsQueryValue(key, value)
+	case readTargetNodes:
+		// The inventory API checks the selector and the inventory, and its
+		// message names what is wrong.
+		switch key {
+		case "labels", "inventory", "name":
+			return value != ""
+		case "page":
+			return validIntRange(value, 1, 0)
+		case "perPage":
+			return validIntRange(value, 1, 200)
+		}
 	}
 	return false
 }
@@ -1291,6 +1366,9 @@ func normalizeDAGList(raw any) (map[string]any, error) {
 		if schedules := scheduleStrings(dag.Dag.Schedule); len(schedules) > 0 {
 			item["schedule"] = schedules
 		}
+		if dag.Dag.RestartPolicy != nil {
+			item["restartPolicy"] = string(*dag.Dag.RestartPolicy)
+		}
 		if dag.Dag.Labels != nil && len(*dag.Dag.Labels) > 0 {
 			item["labels"] = *dag.Dag.Labels
 		}
@@ -1350,6 +1428,12 @@ func normalizeDAGDetails(raw any, fallbackName string) (map[string]any, error) {
 		if schedules := scheduleStrings(dag.Schedule); len(schedules) > 0 {
 			out["schedule"] = schedules
 		}
+		if dag.RestartPolicy != nil {
+			out["restartPolicy"] = string(*dag.RestartPolicy)
+			if dag.RestartWaitSec != nil {
+				out["restartWaitSec"] = *dag.RestartWaitSec
+			}
+		}
 		if dag.Labels != nil && len(*dag.Labels) > 0 {
 			out["labels"] = *dag.Labels
 		}
@@ -1367,6 +1451,16 @@ func normalizeDAGDetails(raw any, fallbackName string) (map[string]any, error) {
 		}
 		if dag.NextRun != nil {
 			out["nextRun"] = dag.NextRun.Format(time.RFC3339)
+		}
+		if dag.UpcomingRuns != nil && len(*dag.UpcomingRuns) > 0 {
+			runs := make([]string, 0, len(*dag.UpcomingRuns))
+			for _, run := range *dag.UpcomingRuns {
+				runs = append(runs, run.Time.Format(time.RFC3339))
+			}
+			out["upcomingRuns"] = runs
+			if dated := upcomingRunDates(*dag.UpcomingRuns); len(dated) > 0 {
+				out["upcomingRunDates"] = dated
+			}
 		}
 		if dag.Steps != nil && len(*dag.Steps) > 0 {
 			steps := make([]map[string]any, 0, len(*dag.Steps))
@@ -1542,6 +1636,44 @@ func (a runAddress) subRunAddress(subRunID string) runAddress {
 	return runAddress{name: a.name, dagRunID: a.dagRunID, subRunID: subRunID}
 }
 
+// runDatesMap maps a run's dates to their values: a date, or a list of
+// dates for an entry that steps through the window.
+func runDatesMap(dates []daguapi.RunDateValue) map[string]any {
+	out := make(map[string]any, len(dates))
+	for _, date := range dates {
+		if date.List != nil && *date.List {
+			values := []string{}
+			if date.Values != nil {
+				values = *date.Values
+			}
+			out[date.Name] = values
+			continue
+		}
+		value := ""
+		if date.Value != nil {
+			value = *date.Value
+		}
+		out[date.Name] = value
+	}
+	return out
+}
+
+// upcomingRunDates lists the dates each upcoming run gets, for a DAG with
+// dates.
+func upcomingRunDates(runs []daguapi.UpcomingRun) []map[string]any {
+	var out []map[string]any
+	for _, run := range runs {
+		if run.Dates == nil || len(*run.Dates) == 0 {
+			continue
+		}
+		out = append(out, map[string]any{
+			"time":  run.Time.Format(time.RFC3339),
+			"dates": runDatesMap(*run.Dates),
+		})
+	}
+	return out
+}
+
 func normalizeRunDetails(raw any, addr runAddress) (map[string]any, error) {
 	run, err := dagRunDetailsFromResponse(raw)
 	if err != nil {
@@ -1578,6 +1710,9 @@ func normalizeRunDetails(raw any, addr runAddress) (map[string]any, error) {
 	if run.AttemptId != nil && *run.AttemptId != "" {
 		out["attemptId"] = *run.AttemptId
 	}
+	if run.Error != nil && *run.Error != "" {
+		out["error"] = *run.Error
+	}
 	if isSetTimestamp(run.StartedAt) {
 		out["startedAt"] = run.StartedAt
 	}
@@ -1589,6 +1724,12 @@ func normalizeRunDetails(raw any, addr runAddress) (map[string]any, error) {
 	}
 	if run.Params != nil && *run.Params != "" {
 		out["params"] = *run.Params
+	}
+	if run.Dates != nil && len(*run.Dates) > 0 {
+		out["dates"] = runDatesMap(*run.Dates)
+	}
+	if run.DefaultSlot != nil && *run.DefaultSlot {
+		out["defaultSlot"] = true
 	}
 	if run.Labels != nil && len(*run.Labels) > 0 {
 		out["labels"] = *run.Labels
@@ -1620,6 +1761,82 @@ func normalizeRunDetails(raw any, addr runAddress) (map[string]any, error) {
 		out["handlers"] = handlers
 	}
 	return out, nil
+}
+
+// Run outputs go into a model's context, so a run response carries at most
+// this many outputs and bytes. A value is never cut, because a cut JSON value
+// is invalid; one that does not fit is left out and counted instead.
+const (
+	runOutputsMaxCount     = 50
+	runOutputValueMaxBytes = 4 << 10
+	runOutputsMaxBytes     = 32 << 10
+)
+
+// runOutputFields returns the fields to add to a run response for the
+// outputs loaded with result. run is result.Details decoded.
+func runOutputFields(result frontendapi.DAGRunDetailsWithOutputs, run daguapi.DAGRunDetails) map[string]any {
+	var attemptID string
+	if run.AttemptId != nil {
+		attemptID = *run.AttemptId
+	}
+	return boundedRunOutputs(result.Outputs, attemptID, result.OutputsErr)
+}
+
+// boundedRunOutputs returns the run response fields for outputs read from the
+// attempt attemptID. A run without outputs adds no fields. A read error or
+// outputs recorded by another attempt add outputsError instead of outputs.
+// The read error itself is logged by the API and not returned, since it can
+// name server paths.
+func boundedRunOutputs(outputs *ir.DAGRunOutputs, attemptID string, err error) map[string]any {
+	if err != nil {
+		return map[string]any{"outputsError": "outputs could not be read"}
+	}
+	if outputs == nil || len(outputs.Outputs) == 0 {
+		return nil
+	}
+	if recorded := outputs.Metadata.AttemptID; attemptID != "" && recorded != "" && recorded != attemptID {
+		return map[string]any{"outputsError": fmt.Sprintf("outputs were recorded by attempt %s, not the returned attempt %s; read the run again", recorded, attemptID)}
+	}
+
+	kept := make(map[string]string)
+	omitted, total := 0, 0
+	for _, key := range slices.Sorted(maps.Keys(outputs.Outputs)) {
+		value := outputs.Outputs[key]
+		size := len(key) + len(value)
+		if len(kept) == runOutputsMaxCount || len(value) > runOutputValueMaxBytes || total+size > runOutputsMaxBytes {
+			omitted++
+			continue
+		}
+		kept[key] = value
+		total += size
+	}
+	// outputs is left out when no value fits, the same as for a run without
+	// outputs; outputsOmitted then counts every value.
+	fields := map[string]any{}
+	if len(kept) > 0 {
+		fields["outputs"] = kept
+	}
+	if omitted > 0 {
+		fields["outputsOmitted"] = omitted
+	}
+	return fields
+}
+
+// withRunOutputs returns the run details API response in result, served as a
+// run resource, with the run's output fields added next to dagRunDetails. The
+// response is returned unchanged when the run has no outputs.
+func withRunOutputs(result frontendapi.DAGRunDetailsWithOutputs) any {
+	run, err := dagRunDetailsFromResponse(result.Details)
+	if err != nil {
+		return result.Details
+	}
+	fields := runOutputFields(result, run)
+	if len(fields) == 0 {
+		return result.Details
+	}
+	out := map[string]any{"dagRunDetails": run}
+	maps.Copy(out, fields)
+	return out
 }
 
 func dagRunDetailsFromResponse(raw any) (daguapi.DAGRunDetails, error) {
